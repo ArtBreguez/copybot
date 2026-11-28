@@ -13,6 +13,7 @@ pub mod custody;
 pub mod dataapi;
 pub mod feeds;
 pub mod guardwatch;
+pub mod health;
 pub mod firerate;
 pub mod incidents;
 pub mod funding;

@@ -1753,6 +1753,22 @@ async fn main() {
         eprintln!("CONFIG ERROR: funder/signer must be 20-byte hex addresses");
         std::process::exit(2);
     }
+    // Hosted deployments only: a liveness listener that serves GET /health and nothing else.
+    // The dashboard below stays on 127.0.0.1 and is never reachable through this port.
+    match std::env::var("HEALTH_PORT") {
+        Err(_) => {}
+        Ok(raw) => match raw.parse::<u16>() {
+            Ok(port) if port != 0 => {
+                eprintln!("[health] GET /health on 0.0.0.0:{port} (liveness only)");
+                tokio::spawn(async move {
+                    if let Err(e) = copybot_hot::health::serve(port).await {
+                        eprintln!("[health] bind: {e}");
+                    }
+                });
+            }
+            _ => eprintln!("[health] HEALTH_PORT={raw:?} is not a usable port; no health listener"),
+        },
+    }
     let _execution_lease = if live && !shadow {
         match copybot_hot::lease::ExecutionLease::acquire_for_funder(&funder) {
             Ok(lease) => {

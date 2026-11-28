@@ -1,0 +1,44 @@
+# Dry-mode deployment of the engine. Deploy from the repository root:
+#   fly deploy --remote-only --ha=false --config deploy/fly/fly.toml --dockerfile deploy/fly/Dockerfile
+# See docs/OPERATIONS.md ("Deploying to Fly.io") for the one-time secret and volume setup.
+app = "polyquant-engine"
+primary_region = "ams"
+kill_signal = "SIGTERM"
+kill_timeout = 20
+
+[build]
+  dockerfile = "Dockerfile"
+
+[env]
+  # Health listener: GET /health only. The dashboard is not listed here on purpose; it binds
+  # 127.0.0.1 inside the machine and Fly's proxy cannot reach it.
+  HEALTH_PORT = "8080"
+
+# The engine config is a Fly secret, written to a file at boot (the secret must be base64).
+# Keep it mode = "dry". Nothing in this repository ships a populated config.
+[[files]]
+  guest_path = "/app/config/copybot2.toml"
+  secret_name = "COPYBOT_CONFIG_B64"
+
+# Ledger, events and operator state. Config paths are relative to /data (the working dir).
+[mounts]
+  source = "engine_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8080
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = false
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    method = "GET"
+    path = "/health"
+    interval = "15s"
+    timeout = "3s"
+    grace_period = "30s"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "512mb"

@@ -1,0 +1,24 @@
+# Keep populated configuration, keys, state and build output out of the build context.
+# Patterns without `**/` match only at the context root.
+.git
+.github
+**/target
+docs
+scripts
+data
+run
+control
+archive
+logs
+ui-mockups
+deploy/copybot2.toml
+**/*.env
+**/.env*
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.jsonl
+**/*.log
+**/*.db
+**/*.sqlite*

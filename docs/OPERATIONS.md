@@ -27,6 +27,49 @@ Before an upgrade, stop the instance cleanly and take a consistent backup of its
 
 Roll back the executable and configuration deliberately. Do not blindly overwrite newer accounting with an old backup after trades have occurred: restoring old state can duplicate orders or discard fills. Reconcile changed holdings and unknown outcomes before resuming.
 
+## Deploying to Fly.io (dry mode)
+
+`deploy/fly/` is a dry-run deployment of the engine to Fly.io: a `Dockerfile`, `entrypoint.sh` and `fly.toml` for the app `polyquant-engine` in region `ams`, one `shared-cpu-1x` machine with 512 MB that is never auto-stopped. Run it only with `mode = "dry"`. It carries no signing key, and live trading from Fly is not set up.
+
+**Build on Fly's builder only.** The release profile uses fat LTO and needs more memory than a small workstation has. Always pass `--remote-only`. Do not use `--local-only` or run `docker build` on a small machine.
+
+**What is reachable.** The machine publishes one port, 8080, from a separate listener that answers `GET /health` with `200 ok` and everything else with `404`. It is liveness only and reports no engine state. The dashboard stays bound to `127.0.0.1:8807` inside the machine and is not routed by Fly, so it is not reachable from the internet. To look at it, open a shell in the machine and make the request from there (the image has no `curl`; `bash` can open the socket itself):
+
+```sh
+fly ssh console --app polyquant-engine
+bash -c 'exec 3<>/dev/tcp/127.0.0.1/8807; printf "GET /api/status HTTP/1.0\r\n\r\n" >&3; cat <&3'
+```
+
+**One-time setup**, from the repository root. The configuration is a Fly secret that Fly writes to `/app/config/copybot2.toml` at boot, so it must be base64. Use your populated, `mode = "dry"` copy of `deploy/copybot2.toml`, never the example, and keep it out of Git. Relative paths in it (`data/...`, `run/...`) resolve under `/data`, the persistent volume.
+
+```sh
+fly apps create polyquant-engine
+fly volumes create engine_data --app polyquant-engine --region ams --size 1
+printf 'COPYBOT_CONFIG_B64=%s\n' "$(base64 -w0 deploy/copybot2.toml)" \
+  | fly secrets import --stage --app polyquant-engine
+```
+
+**Deploy**, from the repository root:
+
+```sh
+fly deploy --remote-only --ha=false \
+  --config deploy/fly/fly.toml --dockerfile deploy/fly/Dockerfile
+```
+
+`--ha=false` keeps a single machine; without it Fly creates a standby. Never run a second engine against the same funded account. A changed secret takes effect on the next deploy or machine restart.
+
+**Check it came up:**
+
+```sh
+fly status --app polyquant-engine
+curl -fsS https://polyquant-engine.fly.dev/health
+fly logs --app polyquant-engine
+```
+
+The log should show `[health] GET /health on 0.0.0.0:8080` and the engine starting in `dry` mode. The image has not been built or run as part of the change that added these files; treat the first deploy as the first test, and confirm the health check passes before relying on it.
+
+The container starts as root only to hand the freshly mounted volume to the service user, then `entrypoint.sh` drops to uid 10001 before it executes the engine.
+
 ## Things to check
 
 - Fresh feed and observer timestamps, not just an active process.
