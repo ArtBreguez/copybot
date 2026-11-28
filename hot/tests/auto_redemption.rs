@@ -322,29 +322,57 @@ fn legacy_full_release_correction_still_books_once_after_restart() {
     assert_closed(&f, 60.0);
 }
 
+fn envelope(next_cursor: Option<&str>) -> String {
+    serde_json::json!({
+        "data": [],
+        "pagination": { "limit": 500, "offset": 0, "has_more": next_cursor.is_some(), "next_cursor": next_cursor }
+    })
+    .to_string()
+}
+
 #[tokio::test]
 async fn http_smoke_empty_portfolio_closes_but_http_failure_does_not() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    for (status, body, expected) in [
-        ("200 OK", "[]", true),
-        ("503 Service Unavailable", "[]", false),
-        ("200 OK", "{}", false),
-    ] {
+    let empty = envelope(None);
+    let more = envelope(Some("c1"));
+    let first = "GET /v2/positions?user=synthetic-wallet&limit=500 ";
+    let second = "GET /v2/positions?user=synthetic-wallet&limit=500&cursor=c1 ";
+    // (label, [(expected request line, status, body)], the empty portfolio is proven)
+    let cases: Vec<(&str, Vec<(&str, &str, String)>, bool)> = vec![
+        ("empty and complete", vec![(first, "200 OK", empty.clone())], true),
+        ("http 503", vec![(first, "503 Service Unavailable", empty.clone())], false),
+        ("not an envelope", vec![(first, "200 OK", "{}".into())], false),
+        ("v1 bare array", vec![(first, "200 OK", "[]".into())], false),
+        (
+            "cursor followed to the end",
+            vec![(first, "200 OK", more.clone()), (second, "200 OK", empty.clone())],
+            true,
+        ),
+        (
+            "second page fails",
+            vec![(first, "200 OK", more.clone()), (second, "503 Service Unavailable", empty.clone())],
+            false,
+        ),
+    ];
+    for (label, script, expected) in cases {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
             tokio::time::timeout(std::time::Duration::from_secs(5), async move {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                let mut chunk = [0u8; 1024];
-                while !request.windows(4).any(|w| w == b"\r\n\r\n") {
-                    let n = socket.read(&mut chunk).await.unwrap();
-                    assert!(n > 0); request.extend_from_slice(&chunk[..n]);
+                for (line, status, body) in script {
+                    let (mut socket, _) = listener.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+                        let n = socket.read(&mut chunk).await.unwrap();
+                        assert!(n > 0); request.extend_from_slice(&chunk[..n]);
+                    }
+                    let request = String::from_utf8(request).unwrap();
+                    assert!(request.starts_with(line), "unexpected request: {request}");
+                    assert!(!request.contains("offset"), "v2 is cursor-only");
+                    let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                    socket.write_all(response.as_bytes()).await.unwrap();
                 }
-                let request = String::from_utf8(request).unwrap();
-                assert!(request.starts_with("GET /positions?user=synthetic-wallet&sizeThreshold=0&limit=500&offset=0&includeArchived=true "));
-                let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-                socket.write_all(response.as_bytes()).await.unwrap();
             }).await.unwrap();
         });
         let mut f = Fixture::new();
@@ -360,7 +388,6 @@ async fn http_smoke_empty_portfolio_closes_but_http_failure_does_not() {
             &base,
             "synthetic-wallet",
             "0",
-            "&includeArchived=true",
             r.ts,
         )
         .await;
@@ -369,12 +396,12 @@ async fn http_smoke_empty_portfolio_closes_but_http_failure_does_not() {
             .ledger
             .settle_redeemed_open("test", "123", &r, &snapshot, false);
         if expected {
-            assert!(result.unwrap());
+            assert!(result.unwrap(), "{label}");
             f.reload();
             assert_closed(&f, 60.0);
         } else {
-            assert!(result.is_err());
-            assert_eq!(f.ledger.holdings("test")["123"], 100.0);
+            assert!(result.is_err(), "{label}");
+            assert_eq!(f.ledger.holdings("test")["123"], 100.0, "{label}");
         }
     }
 }

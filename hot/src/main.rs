@@ -594,25 +594,18 @@ async fn seed_pair_ledger(
     leader: &str,
     ledger: &std::sync::Mutex<copybot_hot::pairledger::PairLedger>,
 ) -> Result<(usize, usize), String> {
-    let mut all: Vec<serde_json::Value> = Vec::new();
-    for offset in (0..4000).step_by(500) {
-        let url = format!(
-            "https://data-api.polymarket.com/activity?\
-user={leader}&limit=500&offset={offset}"
-        );
-        let rows: Vec<serde_json::Value> = match http.get(&url).send().await {
-            Ok(r) if r.status().is_success() => {
-                r.json().await.map_err(|e| e.to_string())?
-            }
-            Ok(r) => return Err(format!("activity HTTP {}", r.status())),
-            Err(e) => return Err(e.to_string()),
-        };
-        let n = rows.len();
-        all.extend(rows);
-        if n < 500 {
-            break;
-        }
+    let plan = copybot_hot::dataapi::Plan {
+        endpoint: copybot_hot::dataapi::Endpoint::Activity,
+        query: format!("user={leader}"),
+        limit: 500,
+        max_pages: 8,
+        retries: 0,
+    };
+    let walked = copybot_hot::dataapi::walk(http, copybot_hot::dataapi::BASE, &plan).await;
+    if let Some((_, why)) = &walked.failed {
+        return Err(format!("activity {why}"));
     }
+    let all = walked.rows;
     let seeds = copybot_hot::pairledger::seed_rows_from_activity(&all);
     let n = seeds.len();
     let mut g = ledger.lock().map_err(|_| "pair ledger lock poisoned".to_string())?;
@@ -1445,10 +1438,9 @@ async fn reactivate_lane(
     let leader = format!("0x{}", hex::encode(lane.cfg.wallet20));
     let snap = copybot_hot::positions::fetch(
             http,
-            "https://data-api.polymarket.com",
+            copybot_hot::dataapi::BASE,
             &leader,
             "0.0001",
-            "",
             copybot_hot::ledger::now_secs(),
         )
         .await;
@@ -2345,10 +2337,9 @@ the rescue ladder. Attribute it, or flatten by hand, rather than leaving it."
             async move {
                 let snap = copybot_hot::positions::fetch(
                         &c,
-                        "https://data-api.polymarket.com",
+                        copybot_hot::dataapi::BASE,
                         &w,
                         "0.01",
-                        "",
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -2709,10 +2700,9 @@ still be holding something, check that the funder address is right."
                 tokio::time::sleep(Duration::from_secs(300)).await;
                 let snap = copybot_hot::positions::fetch(
                         &http,
-                        "https://data-api.polymarket.com",
+                        copybot_hot::dataapi::BASE,
                         &f2,
                         "0.01",
-                        "",
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -2899,39 +2889,31 @@ kill switch is inert. Aborting so systemd restarts a coherent process."
                 let mut tick = tokio::time::interval(Duration::from_secs(300));
                 loop {
                     tick.tick().await;
-                    let mut scanned = 0usize;
-                    for page in 0..MAX_PAGES {
-                        let url = format!(
-                            "https://data-api.polymarket.com/trades?user={funder_t}\
-                             &limit={PAGE}&offset={}",
-                            page * PAGE
-                        );
-                        let rows: Vec<serde_json::Value> = match http_t
-                            .get(&url)
-                            .send()
-                            .await
-                        {
-                            Ok(r) if r.status().is_success() => {
-                                r.json().await.unwrap_or_default()
+                    let plan = copybot_hot::dataapi::Plan {
+                        endpoint: copybot_hot::dataapi::Endpoint::Trades,
+                        query: format!("user={funder_t}"),
+                        limit: PAGE,
+                        max_pages: MAX_PAGES,
+                        retries: 0,
+                    };
+                    let rows = copybot_hot::dataapi::walk(
+                            &http_t,
+                            copybot_hot::dataapi::BASE,
+                            &plan,
+                        )
+                        .await
+                        .rows;
+                    let scanned = rows.len();
+                    if scanned > 0 {
+                        let mut w = cache_t.write().unwrap();
+                        for row in &rows {
+                            if let (Some(tok), Some(title)) = (
+                                row["asset"].as_str(),
+                                row["title"].as_str(),
+                            ) {
+                                w.entry(tok.to_string())
+                                    .or_insert_with(|| title.to_string());
                             }
-                            _ => break,
-                        };
-                        let n = rows.len();
-                        if n > 0 {
-                            let mut w = cache_t.write().unwrap();
-                            for row in &rows {
-                                if let (Some(tok), Some(title)) = (
-                                    row["asset"].as_str(),
-                                    row["title"].as_str(),
-                                ) {
-                                    w.entry(tok.to_string())
-                                        .or_insert_with(|| title.to_string());
-                                }
-                            }
-                        }
-                        scanned += n;
-                        if n < PAGE {
-                            break;
                         }
                     }
                     eprintln!(
@@ -3454,10 +3436,9 @@ declared net external funding (deposits - withdrawals); independent of lane allo
                                                 Duration::from_secs(15),
                                                 copybot_hot::positions::fetch(
                                                     &http2,
-                                                    "https://data-api.polymarket.com",
+                                                    copybot_hot::dataapi::BASE,
                                                     &funder2,
                                                     "0.0001",
-                                                    "",
                                                     now_s,
                                                 ),
                                             )
@@ -4456,16 +4437,15 @@ derived but are NOT accepted; every order would be refused. Refusing to continue
                 };
                 let Some(cr) = creds3.as_ref() else { continue };
                 let Some(key) = pk3.as_ref() else { continue };
-                let url = format!(
-                    "https://data-api.polymarket.com/positions?user={f3}\
-&sizeThreshold=0.0001&limit=500"
-                );
-                let Ok(resp) = http.get(&url).send().await else { continue };
-                if !resp.status().is_success() {
-                    continue;
-                }
-                let Ok(v) = resp.json::<serde_json::Value>().await else { continue };
-                let Some(ours) = v.as_array() else { continue };
+                let Ok(ours_rows) = copybot_hot::dataapi::positions_page(
+                        &http,
+                        copybot_hot::dataapi::BASE,
+                        &f3,
+                        "0.0001",
+                        false,
+                    )
+                    .await else { continue };
+                let ours = &ours_rows;
                 for lane in r3.snapshot().iter() {
                     let name = lane.cfg.name.clone();
                     if !lane.state.armed.load(Ordering::Relaxed) {
@@ -4479,39 +4459,37 @@ derived but are NOT accepted; every order would be refused. Refusing to continue
                         continue;
                     }
                     let leader = format!("0x{}", hex::encode(lane.cfg.wallet20));
-                    let his_url = format!(
-                        "https://data-api.polymarket.com/positions?user={leader}\
-&sizeThreshold=0.0001&limit=500"
-                    );
-                    let his = match http.get(&his_url).send().await {
-                        Ok(resp) if resp.status().is_success() => {
-                            match resp.json::<serde_json::Value>().await {
-                                Ok(rows) => {
-                                    rows.as_array()
-                                        .map(|a| {
-                                            a
-                                                .iter()
-                                                .filter_map(|p| {
-                                                    let token = p["asset"].as_str()?.to_string();
-                                                    let size = p["size"]
-                                                        .as_f64()
-                                                        .or_else(|| p["size"].as_str().and_then(|x| x.parse().ok()))
-                                                        .unwrap_or(0.0);
-                                                    let avg = p["avgPrice"]
-                                                        .as_f64()
-                                                        .or_else(|| {
-                                                            p["avgPrice"].as_str().and_then(|x| x.parse().ok())
-                                                        })
-                                                        .unwrap_or(0.0);
-                                                    Some((token, (size, avg)))
-                                                })
-                                                .collect::<std::collections::HashMap<_, _>>()
-                                        })
-                                }
-                                Err(_) => None,
-                            }
+                    let his = match copybot_hot::dataapi::positions_page(
+                            &http,
+                            copybot_hot::dataapi::BASE,
+                            &leader,
+                            "0.0001",
+                            false,
+                        )
+                        .await
+                    {
+                        Ok(rows) => {
+                            Some(
+                                rows
+                                    .iter()
+                                    .filter_map(|p| {
+                                        let token = p["asset"].as_str()?.to_string();
+                                        let size = p["size"]
+                                            .as_f64()
+                                            .or_else(|| p["size"].as_str().and_then(|x| x.parse().ok()))
+                                            .unwrap_or(0.0);
+                                        let avg = p["avgPrice"]
+                                            .as_f64()
+                                            .or_else(|| {
+                                                p["avgPrice"].as_str().and_then(|x| x.parse().ok())
+                                            })
+                                            .unwrap_or(0.0);
+                                        Some((token, (size, avg)))
+                                    })
+                                    .collect::<std::collections::HashMap<_, _>>(),
+                            )
                         }
-                        _ => None,
+                        Err(_) => None,
                     };
                     let Some(his) = his else {
                         e3.emit(
@@ -4925,16 +4903,15 @@ SOLD — the wallet still holds everything it held before.",
                 let (Some(cr), Some(key)) = (creds4.as_ref(), pk4.as_ref()) else {
                     continue
                 };
-                let url = format!(
-                    "https://data-api.polymarket.com/positions?user={f4}\
-&sizeThreshold=0.0001&limit=500"
-                );
-                let ours: Vec<serde_json::Value> = match http.get(&url).send().await {
-                    Ok(r) if r.status().is_success() => {
-                        r.json().await.unwrap_or_default()
-                    }
-                    _ => Vec::new(),
-                };
+                let ours: Vec<serde_json::Value> = copybot_hot::dataapi::positions_page(
+                        &http,
+                        copybot_hot::dataapi::BASE,
+                        &f4,
+                        "0.0001",
+                        false,
+                    )
+                    .await
+                    .unwrap_or_default();
                 let mark_of = |tok: &str| -> f64 {
                     ours.iter()
                         .find(|p| p["asset"].as_str() == Some(tok))
@@ -5154,10 +5131,9 @@ legs, paying the book twice."
                 tick.tick().await;
                 let ours_snap = copybot_hot::positions::fetch(
                         &http,
-                        "https://data-api.polymarket.com",
+                        copybot_hot::dataapi::BASE,
                         &f5,
                         "0.0001",
-                        "",
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -5208,10 +5184,9 @@ legs, paying the book twice."
                     let leader = format!("0x{}", hex::encode(lane.cfg.wallet20));
                     let his_snap = copybot_hot::positions::fetch(
                             &http,
-                            "https://data-api.polymarket.com",
+                            copybot_hot::dataapi::BASE,
                             &leader,
                             "0.0001",
-                            "",
                             copybot_hot::ledger::now_secs(),
                         )
                         .await;
@@ -5222,10 +5197,9 @@ legs, paying the book twice."
                     if his.is_empty() {
                         let s2 = copybot_hot::positions::fetch(
                                 &http,
-                                "https://data-api.polymarket.com",
+                                copybot_hot::dataapi::BASE,
                                 &leader,
                                 "0.0001",
-                                "",
                                 copybot_hot::ledger::now_secs(),
                             )
                             .await;
@@ -5431,10 +5405,9 @@ refused the booking — holding the pair; do NOT sell, the shares are already go
                                     } else {
                                         let after = copybot_hot::positions::fetch(
                                                 &http,
-                                                "https://data-api.polymarket.com",
+                                                copybot_hot::dataapi::BASE,
                                                 &f5,
                                                 "0.0001",
-                                                "",
                                                 copybot_hot::ledger::now_secs(),
                                             )
                                             .await;
@@ -5792,10 +5765,9 @@ naked exposure and is flattened regardless of the merge outcome"
                 };
                 let snap = copybot_hot::positions::fetch(
                         &http,
-                        "https://data-api.polymarket.com",
+                        copybot_hot::dataapi::BASE,
                         &user6,
                         "0.0001",
-                        "",
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -6501,10 +6473,9 @@ this as a bad read, not a mass cancellation",
                     else { continue };
                     let snap = copybot_hot::positions::fetch(
                             &http,
-                            "https://data-api.polymarket.com",
+                            copybot_hot::dataapi::BASE,
                             &spec.leader,
                             "0.0001",
-                            "",
                             copybot_hot::ledger::now_secs(),
                         )
                         .await;
@@ -6604,10 +6575,9 @@ this as a bad read, not a mass cancellation",
                 tick.tick().await;
                 let snap = copybot_hot::positions::fetch(
                         &http,
-                        "https://data-api.polymarket.com",
+                        copybot_hot::dataapi::BASE,
                         &fund_ca,
                         "0.0001",
-                        "",
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -6712,16 +6682,14 @@ this as a bad read, not a mass cancellation",
             let mut tick = tokio::time::interval(Duration::from_secs(60));
             loop {
                 tick.tick().await;
-                let url = format!(
-                    "https://data-api.polymarket.com/positions?user={fund}\
-&sizeThreshold=0.0001&limit=500&redeemable=true"
-                );
-                let rows: Vec<serde_json::Value> = match http.get(&url).send().await {
-                    Ok(r) if r.status().is_success() => {
-                        r.json().await.unwrap_or_default()
-                    }
-                    _ => continue,
-                };
+                let Ok(rows) = copybot_hot::dataapi::positions_page(
+                        &http,
+                        copybot_hot::dataapi::BASE,
+                        &fund,
+                        "0.0001",
+                        true,
+                    )
+                    .await else { continue };
                 let mut payout: std::collections::HashMap<String, f64> = Default::default();
                 for p in &rows {
                     let view = copybot_hot::settlement::PositionView {
@@ -6807,32 +6775,28 @@ this as a bad read, not a mass cancellation",
                 );
                 const PAGE: usize = 200;
                 const MAX_PAGES: usize = 25;
-                let mut redemptions = Vec::new();
-                for page in 0..MAX_PAGES {
-                    let url = format!(
-                        "https://data-api.polymarket.com/activity?user={fund}\
-&limit={PAGE}&offset={}&type=REDEEM",
-                        page * PAGE
-                    );
-                    let body: serde_json::Value = match http.get(&url).send().await {
-                        Ok(r) if r.status().is_success() => {
-                            r.json().await.unwrap_or_default()
-                        }
-                        _ => break,
-                    };
-                    let rows = copybot_hot::settlement::parse_redemptions(&body);
-                    let short = body.as_array().map(|a| a.len() < PAGE).unwrap_or(true);
-                    redemptions.extend(rows);
-                    if short {
-                        break;
-                    }
-                    if page + 1 == MAX_PAGES {
-                        eprintln!(
-                            "[settle] redemption scan reached the {MAX_PAGES}-page cap; \
+                let plan = copybot_hot::dataapi::Plan {
+                    endpoint: copybot_hot::dataapi::Endpoint::Activity,
+                    query: format!("user={fund}&type=REDEEM"),
+                    limit: PAGE,
+                    max_pages: MAX_PAGES,
+                    retries: 0,
+                };
+                let walked = copybot_hot::dataapi::walk(
+                        &http,
+                        copybot_hot::dataapi::BASE,
+                        &plan,
+                    )
+                    .await;
+                if walked.failed.is_none() && !walked.exhausted {
+                    eprintln!(
+                        "[settle] redemption scan reached the {MAX_PAGES}-page cap; \
 older history is not covered and may require offline reconciliation"
-                        );
-                    }
+                    );
                 }
+                let redemptions = copybot_hot::settlement::parse_redemptions(
+                    &serde_json::Value::Array(walked.rows),
+                );
                 if redemptions.is_empty() {
                     continue;
                 }
@@ -6841,7 +6805,7 @@ older history is not covered and may require offline reconciliation"
                     continue;
                 }
                 let settlement_snapshot = copybot_hot::positions::fetch(
-                    &http, "https://data-api.polymarket.com", &fund, "0", "&includeArchived=true",
+                    &http, copybot_hot::dataapi::BASE, &fund, "0",
                     copybot_hot::ledger::now_secs(),
                 ).await;
                 let lane_names: Vec<String> = rt
@@ -7057,10 +7021,9 @@ older history is not covered and may require offline reconciliation"
                 tick.tick().await;
                 let snap = copybot_hot::positions::fetch(
                         &http,
-                        "https://data-api.polymarket.com",
+                        copybot_hot::dataapi::BASE,
                         &fund,
                         "0.0001",
-                        "",
                         (now_ms() / 1000) as i64,
                     )
                     .await;
@@ -7241,10 +7204,9 @@ loss are unchanged."
                 };
                 let pos_snap = copybot_hot::positions::fetch(
                         &hc,
-                        "https://data-api.polymarket.com",
+                        copybot_hot::dataapi::BASE,
                         &wallet,
                         "0",
-                        "",
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -7405,16 +7367,23 @@ and its age is real"
                 }
                 let mut set = std::collections::HashSet::new();
                 for leader in leaders {
-                    let url = format!(
-                        "https://data-api.polymarket.com/activity?\
-user={leader}&limit=500"
-                    );
-                    let rows: Vec<serde_json::Value> = match hc.get(&url).send().await {
-                        Ok(r) if r.status().is_success() => {
-                            r.json().await.unwrap_or_default()
-                        }
-                        _ => continue,
+                    let plan = copybot_hot::dataapi::Plan {
+                        endpoint: copybot_hot::dataapi::Endpoint::Activity,
+                        query: format!("user={leader}"),
+                        limit: 500,
+                        max_pages: 1,
+                        retries: 0,
                     };
+                    let walked = copybot_hot::dataapi::walk(
+                            &hc,
+                            copybot_hot::dataapi::BASE,
+                            &plan,
+                        )
+                        .await;
+                    if walked.failed.is_some() {
+                        continue;
+                    }
+                    let rows = walked.rows;
                     for r in &rows {
                         let ty = r["type"].as_str().unwrap_or("");
                         let political = ty == "SPLIT" || ty == "MERGE"

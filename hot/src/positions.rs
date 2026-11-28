@@ -80,22 +80,13 @@ impl Positions {
         self.rows.is_empty()
     }
 }
-pub fn page_url(
-    base: &str,
-    user: &str,
-    size_threshold: &str,
-    offset: usize,
-    extra: &str,
-) -> String {
-    format!(
-        "{base}/positions?user={user}&sizeThreshold={size_threshold}\
-             &limit={PAGE}&offset={offset}{extra}"
-    )
-}
+/// A read is complete only when the server stopped handing out cursors (`exhausted`). A short
+/// page proves nothing under cursor paging, so page sizes play no part in the verdict.
 pub fn judge(
     page_lens: &[usize],
     failed_at: Option<(usize, String)>,
     cap: usize,
+    exhausted: bool,
 ) -> Completeness {
     if let Some((idx, why)) = failed_at {
         return Completeness::Failed {
@@ -103,20 +94,12 @@ pub fn judge(
             why,
         };
     }
-    match page_lens.last() {
-        Some(&n) if n < PAGE => Completeness::Complete,
-        None => Completeness::Complete,
-        Some(_) if page_lens.len() >= cap => {
-            Completeness::Truncated {
-                pages: page_lens.len(),
-                cap,
-            }
-        }
-        Some(_) => {
-            Completeness::Truncated {
-                pages: page_lens.len(),
-                cap,
-            }
+    if exhausted {
+        Completeness::Complete
+    } else {
+        Completeness::Truncated {
+            pages: page_lens.len(),
+            cap,
         }
     }
 }
@@ -127,25 +110,32 @@ mod tests {
         serde_json::json!({ "asset" : asset, "size" : size })
     }
     #[test]
-    fn a_SHORT_final_page_proves_completeness() {
-        assert_eq!(judge(& [500, 500, 12], None, MAX_PAGES), Completeness::Complete);
-        assert_eq!(judge(& [3], None, MAX_PAGES), Completeness::Complete);
-        assert_eq!(judge(& [0], None, MAX_PAGES), Completeness::Complete);
-        assert_eq!(judge(& [], None, MAX_PAGES), Completeness::Complete);
+    fn only_an_EXHAUSTED_cursor_proves_completeness() {
+        assert_eq!(judge(& [500, 500, 12], None, MAX_PAGES, true), Completeness::Complete);
+        assert_eq!(judge(& [3], None, MAX_PAGES, true), Completeness::Complete);
+        assert_eq!(judge(& [0], None, MAX_PAGES, true), Completeness::Complete);
+        assert_eq!(judge(& [], None, MAX_PAGES, true), Completeness::Complete);
     }
     #[test]
-    fn a_FULL_final_page_at_the_budget_is_TRUNCATED() {
+    fn a_SHORT_page_with_more_to_read_is_TRUNCATED_not_complete() {
+        assert!(
+            matches!(judge(& [500, 12], None, MAX_PAGES, false), Completeness::Truncated { ..
+            })
+        );
+    }
+    #[test]
+    fn a_pending_cursor_at_the_budget_is_TRUNCATED() {
         let lens = vec![500usize; MAX_PAGES];
         assert!(
-            matches!(judge(& lens, None, MAX_PAGES), Completeness::Truncated { .. })
+            matches!(judge(& lens, None, MAX_PAGES, false), Completeness::Truncated { .. })
         );
     }
     #[test]
     fn a_FAILED_page_is_never_COMPLETE_however_much_we_got() {
-        let c = judge(&[500, 500], Some((2, "503".into())), MAX_PAGES);
+        let c = judge(&[500, 500], Some((2, "503".into())), MAX_PAGES, false);
         assert!(! c.is_complete());
         assert!(c.reason().contains("page 3 failed"));
-        assert!(! judge(& [7], Some((1, "timeout".into())), MAX_PAGES).is_complete());
+        assert!(! judge(& [7], Some((1, "timeout".into())), MAX_PAGES, true).is_complete());
     }
     #[test]
     fn DESTRUCTIVE_action_is_refused_on_anything_but_a_complete_read() {
@@ -179,54 +169,28 @@ mod tests {
         assert!((m["U"] - 3.25).abs() < 1e-9);
         assert_eq!(m.len(), 2, "a row with no asset is skipped, not fatal");
     }
-    #[test]
-    fn page_url_advances_the_offset_and_keeps_extras() {
-        let u = page_url("https://x", "0xabc", "0.0001", 1000, "&redeemable=true");
-        assert!(u.contains("offset=1000"));
-        assert!(u.contains("limit=500"));
-        assert!(u.contains("redeemable=true"));
-    }
 }
+/// Read every position the wallet holds (Data API v2, cursor-walked). `size_threshold` is the
+/// v1 `sizeThreshold` value; v2 has no such filter, so it is applied after the fetch.
 pub async fn fetch(
     http: &reqwest::Client,
     base: &str,
     user: &str,
     size_threshold: &str,
-    extra: &str,
     now: i64,
 ) -> Positions {
-    let mut rows = Vec::new();
-    let mut lens = Vec::new();
-    let mut failed = None;
-    for page in 0..MAX_PAGES {
-        let url = page_url(base, user, size_threshold, page * PAGE, extra);
-        let got = match http.get(&url).send().await {
-            Ok(r) if r.status().is_success() => {
-                r.json::<Vec<serde_json::Value>>()
-                    .await
-                    .map_err(|e| format!("decode: {e}"))
-            }
-            Ok(r) => Err(format!("http {}", r.status().as_u16())),
-            Err(e) => Err(format!("transport: {e}")),
-        };
-        match got {
-            Ok(batch) => {
-                let n = batch.len();
-                rows.extend(batch);
-                lens.push(n);
-                if n < PAGE {
-                    break;
-                }
-            }
-            Err(why) => {
-                failed = Some((page, why));
-                break;
-            }
-        }
-    }
-    let completeness = judge(&lens, failed, MAX_PAGES);
+    let plan = crate::dataapi::Plan {
+        endpoint: crate::dataapi::Endpoint::Positions,
+        query: crate::dataapi::positions_query(user, false),
+        limit: PAGE,
+        max_pages: MAX_PAGES,
+        retries: 0,
+    };
+    let mut walked = crate::dataapi::walk(http, base, &plan).await;
+    crate::dataapi::keep_size_at_least(&mut walked.rows, size_threshold.parse().unwrap_or(0.0));
+    let completeness = judge(&walked.page_lens, walked.failed, MAX_PAGES, walked.exhausted);
     Positions {
-        rows,
+        rows: walked.rows,
         completeness,
         as_of: now,
     }

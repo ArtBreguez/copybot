@@ -1,6 +1,6 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
-pub const DATA_API: &str = "https://data-api.polymarket.com";
+pub const DATA_API: &str = crate::dataapi::BASE;
 pub const V1_BASELINE_GAP_C: f64 = 1.71;
 pub const V1_BASELINE_GAP_PCT: f64 = 4.06;
 pub const V1_BASELINE_N: usize = 107;
@@ -84,16 +84,6 @@ pub struct Matchup {
     hist: Mutex<Option<(Instant, std::sync::Arc<History>)>>,
 }
 const HISTORY_FOR: Duration = Duration::from_secs(600);
-async fn get_json(
-    http: &reqwest::Client,
-    url: &str,
-) -> Result<serde_json::Value, String> {
-    let r = http.get(url).send().await.map_err(|e| format!("{e}"))?;
-    if !r.status().is_success() {
-        return Err(format!("HTTP {}", r.status()));
-    }
-    r.json().await.map_err(|e| format!("decode: {e}"))
-}
 fn f(v: &serde_json::Value, k: &str) -> f64 {
     v.get(k)
         .and_then(|x| x.as_f64())
@@ -108,26 +98,18 @@ async fn all_trades(
     w: &str,
     pages: usize,
 ) -> Result<Vec<serde_json::Value>, String> {
-    let mut out = Vec::new();
-    for p in 0..pages {
-        let url = format!("{DATA_API}/trades?user={w}&limit=500&offset={}", p * 500);
-        let mut got = get_json(http, &url).await;
-        if got.is_err() {
-            got = get_json(http, &url).await;
-        }
-        match got {
-            Ok(serde_json::Value::Array(a)) => {
-                let n = a.len();
-                out.extend(a);
-                if n < 500 {
-                    break;
-                }
-            }
-            Err(e) if p == 0 => return Err(format!("trades page 0 for {w}: {e}")),
-            _ => break,
-        }
+    let plan = crate::dataapi::Plan {
+        endpoint: crate::dataapi::Endpoint::Trades,
+        query: format!("user={w}"),
+        limit: 500,
+        max_pages: pages,
+        retries: 1,
+    };
+    let walked = crate::dataapi::walk(http, DATA_API, &plan).await;
+    match walked.failed {
+        Some((0, e)) => Err(format!("trades page 0 for {w}: {e}")),
+        _ => Ok(walked.rows),
     }
-    Ok(out)
 }
 impl Matchup {
     pub fn new() -> Self {
@@ -168,16 +150,8 @@ impl Matchup {
         him: &str,
         lane_epoch: Option<i64>,
     ) -> serde_json::Value {
-        let our_pos = get_json(
-                http,
-                &format!("{DATA_API}/positions?user={us}&sizeThreshold=0.01&limit=500"),
-            )
-            .await;
-        let his_pos = get_json(
-                http,
-                &format!("{DATA_API}/positions?user={him}&sizeThreshold=0.01&limit=500"),
-            )
-            .await;
+        let our_pos = crate::dataapi::positions_page(http, DATA_API, us, "0.01", false).await;
+        let his_pos = crate::dataapi::positions_page(http, DATA_API, him, "0.01", false).await;
         let (our_pos, his_pos) = match (our_pos, his_pos) {
             (Ok(a), Ok(b)) => (a, b),
             (a, b) => {
@@ -186,9 +160,7 @@ impl Matchup {
                 );
             }
         };
-        let empty = vec![];
-        let ours: &Vec<_> = our_pos.as_array().unwrap_or(&empty);
-        let his: &Vec<_> = his_pos.as_array().unwrap_or(&empty);
+        let (ours, his) = (&our_pos, &his_pos);
         if let Some((at, h)) = self.hist.lock().unwrap().as_ref() {
             if at.elapsed() < HISTORY_FOR {
                 return self.assemble(ours, his, h.clone());

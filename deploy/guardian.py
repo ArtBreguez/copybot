@@ -55,9 +55,10 @@ import os
 import sys
 import time
 import urllib.request
+import dataapi
 HIM = os.environ.get('WATCH_WALLET', '').lower()
 OUR = os.environ.get('OUR_WALLET', '')
-DATA_API = 'https://data-api.polymarket.com'
+DATA_API = dataapi.BASE
 BOT_DIR = os.environ.get('BOT_DIR', '/opt/copybot')
 BOT_PORT = int(os.environ.get('BOT_PORT', '8807'))
 BOT_CONFIG = os.environ.get('BOT_CONFIG', os.path.join(BOT_DIR, 'deploy', 'copybot2.toml'))
@@ -334,7 +335,13 @@ def foreign_writer_check(funder, now, prior, fetch=None, ledger_path=None):
     return (st, warnings)
 
 def _foreign_fetch(funder):
-    return http_json('%s/trades?user=%s&limit=%d' % (DATA_API, funder, FOREIGN_PAGE_LIMIT))
+    url = dataapi.page_url(DATA_API, 'trades', 'user=%s' % funder, FOREIGN_PAGE_LIMIT)
+    rows, next_cursor = dataapi.parse_page('trades', http_json(url))
+    if next_cursor and len(rows) < FOREIGN_PAGE_LIMIT:
+        # page_covers() reads a short page as "the whole history"; under cursor paging that
+        # is only true when no cursor is left, so refuse to judge rather than guess.
+        raise ValueError('short page with more still pending')
+    return rows
 
 def reanchor_warnings(pool):
     out = []
@@ -887,24 +894,20 @@ POSITIONS_PAGE = 500
 POSITIONS_MAX_PAGES = 50
 
 def fetch_all_positions(user, page=POSITIONS_PAGE, max_pages=POSITIONS_MAX_PAGES):
-    chain, pages = ({}, [])
-    for i in range(max_pages):
-        url = '%s/positions?user=%s&sizeThreshold=0&limit=%d&offset=%d' % (DATA_API, user, page, i * page)
+    rows, exhausted, error = dataapi.walk(
+        lambda url: http_json(url, headers={'User-Agent': 'guardian'}),
+        DATA_API, 'positions', 'user=%s' % user, page, max_pages)
+    chain = {}
+    for p in rows:
         try:
-            rows = http_json(url, headers={'User-Agent': 'guardian'})
-        except Exception as e:
-            return (chain, False, 'page %d failed: %s' % (i + 1, e))
-        if not isinstance(rows, list):
-            return (chain, False, 'page %d was not a list' % (i + 1))
-        for p in rows:
-            try:
-                chain[str(p['asset'])] = p
-            except (KeyError, TypeError):
-                continue
-        pages.append(len(rows))
-        if len(rows) < page:
-            return (chain, True, 'complete')
-    return (chain, False, 'truncated at the %d-page budget' % max_pages)
+            chain[str(p['asset'])] = p
+        except (KeyError, TypeError):
+            continue
+    if error:
+        return (chain, False, error)
+    if not exhausted:
+        return (chain, False, 'truncated at the %d-page budget' % max_pages)
+    return (chain, True, 'complete')
 REFUTED_QUIET_SECS = 3600
 
 def refutation_is_new(lane, reason, now, path=None):

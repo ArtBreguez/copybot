@@ -10,6 +10,7 @@ pub mod errors;
 pub mod exit_rescue;
 pub mod control;
 pub mod custody;
+pub mod dataapi;
 pub mod feeds;
 pub mod guardwatch;
 pub mod firerate;
