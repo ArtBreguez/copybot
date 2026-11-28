@@ -28,6 +28,23 @@ pub struct Bot {
     pub txpool_rpc: Option<String>,
     #[serde(default = "yes")]
     pub race_h2: bool,
+    /// V2 order `builder` attribution: `0x` + 64 hex characters. Absent means no
+    /// builder (all zeros), which is what every order carried before this key.
+    #[serde(default)]
+    pub builder_code: Option<String>,
+}
+impl Bot {
+    /// The parsed `builder_code`, or all zeros when none is configured.
+    pub fn builder(&self) -> Result<[u8; 32], String> {
+        match &self.builder_code {
+            None => Ok(crate::order::NO_BUILDER),
+            Some(code) => crate::order::parse_builder_code(code),
+        }
+    }
+    pub fn validate(&self) -> Result<(), String> {
+        self.builder()?;
+        Ok(())
+    }
 }
 fn dry() -> String {
     "dry".into()
@@ -354,7 +371,13 @@ pub fn addr20(s: &str) -> Result<[u8; 20], String> {
 impl Root {
     pub fn load(path: &str) -> Result<Root, String> {
         let raw = std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))?;
-        toml::from_str(&raw).map_err(|e| format!("{path}: {e}"))
+        Self::parse(&raw, path)
+    }
+    /// Parse and validate configuration text; `label` names the source in errors.
+    pub fn parse(raw: &str, label: &str) -> Result<Root, String> {
+        let root: Root = toml::from_str(raw).map_err(|e| format!("{label}: {e}"))?;
+        root.bot.validate().map_err(|e| format!("{label}: [bot] {e}"))?;
+        Ok(root)
     }
     pub fn total_seed_usd(&self) -> f64 {
         self.lane
@@ -576,6 +599,51 @@ copy_maker_sells = false
 "#,
         )
         .expect("fixture must parse")
+    }
+
+    fn with_bot_lines(extra: &str) -> String {
+        let base = r#"
+[bot]
+mode = "dry"
+clob_host = "https://example.invalid"
+funder = "0x1111111111111111111111111111111111111111"
+signer = "0x2222222222222222222222222222222222222222"
+events_path = "data/events.jsonl"
+control_path = "run/operator.json"
+"#;
+        format!(
+            "{base}{extra}\n[[lane]]\nname = \"alpha\"\nwallet = \"0x3333333333333333333333333333333333333333\"\n\
+             [lane.sizing]\nmode = \"pct\"\n[lane.budget]\nbankroll_usd = 100.0\n[lane.execution]\nmode = \"taker\"\n"
+        )
+    }
+
+    #[test]
+    fn a_config_without_a_builder_code_behaves_exactly_as_before() {
+        let root = Root::parse(&with_bot_lines(""), "test").expect("old configs must still load");
+        assert_eq!(root.bot.builder_code, None);
+        assert_eq!(root.bot.builder().unwrap(), crate::order::NO_BUILDER);
+    }
+
+    #[test]
+    fn a_configured_builder_code_is_read() {
+        let code = format!("0x{}", "ab".repeat(32));
+        let text = with_bot_lines(&format!("builder_code = \"{code}\""));
+        let root = Root::parse(&text, "test").expect("valid key must load");
+        assert_eq!(root.bot.builder().unwrap(), [0xabu8; 32]);
+    }
+
+    #[test]
+    fn a_malformed_builder_code_is_refused_at_load_not_at_the_first_order() {
+        for bad in [
+            String::new(),
+            "ab".repeat(32),
+            format!("0x{}", "ab".repeat(31)),
+            format!("0x{}zz", "ab".repeat(31)),
+        ] {
+            let text = with_bot_lines(&format!("builder_code = \"{bad}\""));
+            let err = Root::parse(&text, "cfg.toml").expect_err("must refuse");
+            assert!(err.contains("cfg.toml") && err.contains("builder_code"), "{err}");
+        }
     }
 
     #[test]

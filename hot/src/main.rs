@@ -1754,6 +1754,8 @@ async fn main() {
     let funder = root.bot.funder.clone();
     let signer = root.bot.signer.clone();
     let sig_type = root.bot.signature_type;
+    // Validated by Root::load, so this cannot fail; all zeros when no builder is set.
+    let builder_code: [u8; 32] = root.bot.builder().expect("builder_code validated at load");
     if addr20(&funder).is_err() || addr20(&signer).is_err() {
         eprintln!("CONFIG ERROR: funder/signer must be 20-byte hex addresses");
         std::process::exit(2);
@@ -4686,6 +4688,7 @@ derived but are NOT accepted; every order would be refused. Refusing to continue
                             signature_type: st3,
                             timestamp: now_ms(),
                             neg_risk: neg,
+                            builder: builder_code,
                         };
                         let sig = ord.sign_for_type(key);
                         let body = copybot_hot::order::json_body(
@@ -4981,6 +4984,7 @@ SOLD — the wallet still holds everything it held before.",
                         signature_type: st4,
                         timestamp: now_ms(),
                         neg_risk: neg,
+                        builder: builder_code,
                     };
                     let sig = ord.sign_for_type(key);
                     let body = copybot_hot::order::json_body(&ord, &sig, &cr.key, "FAK");
@@ -5570,6 +5574,7 @@ naked exposure and is flattened regardless of the merge outcome"
                                 signature_type: st5,
                                 timestamp: now_ms(),
                                 neg_risk: neg_of(tok),
+                                builder: builder_code,
                             };
                             let sig = ord.sign_for_type(key);
                             let body = copybot_hot::order::json_body(
@@ -5879,6 +5884,7 @@ naked exposure and is flattened regardless of the merge outcome"
                         signature_type: st6,
                         timestamp: now_ms(),
                         neg_risk: neg_of(&o.token),
+                        builder: builder_code,
                     };
                     let sig = ord.sign_for_type(key);
                     let body = copybot_hot::order::json_body(&ord, &sig, &cr.key, "FAK");
@@ -7918,6 +7924,7 @@ savings withdrawal — nothing was done automatically. Check the market by hand.
                             signature_type: sig_type,
                             timestamp: now_ms(),
                             neg_risk: raw.to_neg_risk,
+                            builder: builder_code,
                         };
                         let sig = pk.as_ref().map(|k| ord.sign_for_type(k));
                         let elapsed_us = t0.elapsed().as_nanos() as f64 / 1000.0;

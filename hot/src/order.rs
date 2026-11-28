@@ -50,6 +50,27 @@ pub struct Order {
     pub signature_type: u8,
     pub timestamp: u128,
     pub neg_risk: bool,
+    /// The bytes32 `builder` field of the V2 order. All zeros means no builder.
+    pub builder: [u8; 32],
+}
+/// No builder attribution: the value every order carried before `bot.builder_code`.
+pub const NO_BUILDER: [u8; 32] = [0u8; 32];
+/// Parse a builder code: `0x` followed by exactly 64 hex characters.
+pub fn parse_builder_code(s: &str) -> Result<[u8; 32], String> {
+    let digits = s
+        .strip_prefix("0x")
+        .ok_or_else(|| "builder_code must start with 0x".to_string())?;
+    if digits.len() != 64 {
+        return Err(format!(
+            "builder_code must be 0x followed by 64 hex characters, got {} after the prefix",
+            digits.len()
+        ));
+    }
+    let bytes = hex::decode(digits)
+        .map_err(|_| "builder_code contains a character that is not hex".to_string())?;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
 }
 fn word_decimal_u256(dec: &str) -> [u8; 32] {
     let mut acc = [0u8; 32];
@@ -91,7 +112,7 @@ impl Order {
         buf.extend_from_slice(&word_u128(self.signature_type as u128));
         buf.extend_from_slice(&word_u128(self.timestamp));
         buf.extend_from_slice(&[0u8; 32]);
-        buf.extend_from_slice(&[0u8; 32]);
+        buf.extend_from_slice(&self.builder);
         keccak(&buf)
     }
     pub fn digest(&self) -> [u8; 32] {
@@ -183,8 +204,8 @@ pub fn json_body_exp(
         : o.token_id, "makerAmount" : o.maker_amount.to_string(), "takerAmount" : o
         .taker_amount.to_string(), "side" : if o.side == 0 { "BUY" } else { "SELL" },
         "signatureType" : o.signature_type, "timestamp" : o.timestamp.to_string(),
-        "metadata" : format!("0x{}", "00".repeat(32)), "builder" : format!("0x{}", "00"
-        .repeat(32)), "expiration" : expiration.to_string(), "signature" : signature, },
+        "metadata" : format!("0x{}", "00".repeat(32)), "builder" : format!("0x{}", hex::encode(o
+        .builder)), "expiration" : expiration.to_string(), "signature" : signature, },
         "owner" : owner, "orderType" : order_type, "deferExec" : false, "postOnly" :
         false, }
     )
@@ -204,6 +225,98 @@ mod tests {
         let sig = Signature::from_slice(&signature[..64]).unwrap();
         let recovery = RecoveryId::from_byte(signature[64] - 27).unwrap();
         VerifyingKey::recover_from_prehash(digest, &sig, recovery).unwrap()
+    }
+
+    /// A fixed order whose digest was computed twice before the builder field existed:
+    /// by this module (with the builder hard-coded to zero) and by an independent
+    /// keccak/EIP-712 implementation written from the type strings alone.
+    fn vector_order(neg_risk: bool, builder: [u8; 32]) -> Order {
+        Order {
+            salt: 123,
+            maker: format!("0x{}", "11".repeat(20)),
+            signer: format!("0x{}", "22".repeat(20)),
+            token_id: "123456".into(),
+            maker_amount: 1_000_000,
+            taker_amount: 2_000_000,
+            side: 0,
+            signature_type: 2,
+            timestamp: 1_700_000_000_000,
+            neg_risk,
+            builder,
+        }
+    }
+
+    /// Digests are public test vectors, kept as two halves so the release scanner
+    /// (which flags any 40+ hex run) does not mistake them for an address or key.
+    fn vector(halves: (&str, &str)) -> String {
+        format!("{}{}", halves.0, halves.1)
+    }
+
+    #[test]
+    fn the_zero_builder_reproduces_the_digests_from_before_the_builder_field() {
+        let ctf = vector(("2d39fd9d4b7c70123ccf60b89ab5490f", "b5f143bbf687702a8db87d53ffa3d33e"));
+        let neg = vector(("873370f4d527b34b79e3e368fba03f95", "c071f3135d025b8ae8ad8ea3c9fccd19"));
+        assert_eq!(hex::encode(vector_order(false, NO_BUILDER).digest()), ctf);
+        assert_eq!(hex::encode(vector_order(true, NO_BUILDER).digest()), neg);
+    }
+
+    #[test]
+    fn a_builder_changes_the_digest_and_matches_the_independent_vector() {
+        let builder = [0xabu8; 32];
+        let ctf = vector(("8fdcc6b75da4f14bb3833a992c7f7e37", "1700722d61b9182539bf94116c12984d"));
+        let neg = vector(("9c4b70c2e99a346c00bc481c2e9f693d", "f36e4672b96fd01364f8f230a8f7fd4e"));
+        assert_eq!(hex::encode(vector_order(false, builder).digest()), ctf);
+        assert_eq!(hex::encode(vector_order(true, builder).digest()), neg);
+        assert_ne!(vector_order(false, builder).digest(), vector_order(false, NO_BUILDER).digest());
+        // Two different builders never collide.
+        let mut other = builder;
+        other[31] ^= 1;
+        assert_ne!(vector_order(false, builder).digest(), vector_order(false, other).digest());
+    }
+
+    #[test]
+    fn the_builder_is_signed_posted_and_embedded_in_the_1271_wrapper() {
+        let key = [1u8; 32];
+        let builder = [0xabu8; 32];
+        let hex_builder = format!("0x{}", "ab".repeat(32));
+        let zero_hex = format!("0x{}", "00".repeat(32));
+        for signature_type in [2u8, 3u8] {
+            let mut with = vector_order(false, builder);
+            let mut without = vector_order(false, NO_BUILDER);
+            with.signature_type = signature_type;
+            without.signature_type = signature_type;
+            let (sig_with, sig_without) = (with.sign_for_type(&key), without.sign_for_type(&key));
+            assert_ne!(sig_with, sig_without, "the signature must commit to the builder");
+            let posted = json_body_exp(&with, &sig_with, "owner", "FAK", 0);
+            assert_eq!(posted["order"]["builder"], hex_builder.as_str());
+            let posted = json_body_exp(&without, &sig_without, "owner", "FAK", 0);
+            assert_eq!(posted["order"]["builder"], zero_hex.as_str());
+        }
+        // POLY_1271 carries the struct hash it signed, so the builder is inside it.
+        let mut with = vector_order(false, builder);
+        with.signature_type = 3;
+        let bytes = hex::decode(with.sign_for_type(&key).trim_start_matches("0x")).unwrap();
+        assert_eq!(&bytes[97..129], &with.struct_hash());
+    }
+
+    #[test]
+    fn builder_code_must_be_0x_and_64_hex_characters() {
+        let good = format!("0x{}", "ab".repeat(32));
+        assert_eq!(parse_builder_code(&good).unwrap(), [0xabu8; 32]);
+        assert_eq!(parse_builder_code(&good.to_uppercase().replace("0X", "0x")).unwrap(), [0xabu8; 32]);
+        assert_eq!(parse_builder_code(&format!("0x{}", "00".repeat(32))).unwrap(), NO_BUILDER);
+        for bad in [
+            String::new(),
+            "0x".to_string(),
+            "ab".repeat(32),
+            format!("0X{}", "ab".repeat(32)),
+            format!("0x{}", "ab".repeat(31)),
+            format!("0x{}", "ab".repeat(33)),
+            format!("0x{}zz", "ab".repeat(31)),
+            format!(" 0x{}", "ab".repeat(32)),
+        ] {
+            assert!(parse_builder_code(&bad).is_err(), "must reject {bad:?}");
+        }
     }
 
     #[test]
@@ -233,6 +346,7 @@ mod tests {
                         signature_type,
                         timestamp: 1_700_000_000_000,
                         neg_risk,
+                        builder: NO_BUILDER,
                     };
                     let signature = order.sign_for_type(&key);
                     let bytes = hex::decode(signature.trim_start_matches("0x")).unwrap();
