@@ -7,6 +7,12 @@
 //!
 //! `/health` is liveness only: it says the process is up and its runtime is answering. It
 //! reports no engine state, so exposing it to the internet discloses nothing.
+//!
+//! That is also its limit: it stays 200 while the runtime accepts connections, even if an
+//! engine worker task has died or the feed has stalled, so a platform that restarts on a failed
+//! check restarts a crashed process but never a wedged engine. Reporting non-200 when an engine
+//! heartbeat (last ledger write, last block) goes stale would need a shared timestamp the engine
+//! updates; nothing does yet.
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

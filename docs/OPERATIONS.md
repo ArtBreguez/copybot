@@ -29,11 +29,11 @@ Roll back the executable and configuration deliberately. Do not blindly overwrit
 
 ## Deploying to Fly.io (dry mode)
 
-`deploy/fly/` is a dry-run deployment of the engine to Fly.io: a `Dockerfile`, `entrypoint.sh` and `fly.toml` for the app `polyquant-engine` in region `ams`, one `shared-cpu-1x` machine with 512 MB that is never auto-stopped. Run it only with `mode = "dry"`. It carries no signing key, and live trading from Fly is not set up.
+`deploy/fly/` is a dry-run deployment of the engine to Fly.io: a `Dockerfile`, `entrypoint.sh` and `fly.toml` for the app `polyquant-engine` in region `ams`, one `shared-cpu-1x` machine with 512 MB that is never auto-stopped. Run it only with `mode = "dry"`. It carries no signing key, and live trading from Fly is not set up. The engine enforces the mode: on a Fly machine (`FLY_APP_NAME` or `FLY_MACHINE_ID` set) it exits at boot with a config error for any `mode` other than `dry`, unless `COPYBOT_ALLOW_LIVE_ON_FLY=1` is set. It does not enforce a single machine: the execution lease is a local file lock, so keep `--ha=false` and never start a second machine.
 
 **Build on Fly's builder only.** The release profile uses fat LTO and needs more memory than a small workstation has. Always pass `--remote-only`. Do not use `--local-only` or run `docker build` on a small machine.
 
-**What is reachable.** The machine publishes one port, 8080, from a separate listener that answers `GET /health` with `200 ok` and everything else with `404`. It is liveness only and reports no engine state. The dashboard stays bound to `127.0.0.1:8807` inside the machine and is not routed by Fly, so it is not reachable from the internet. To look at it, open a shell in the machine and make the request from there (the image has no `curl`; `bash` can open the socket itself):
+**What is reachable.** The machine publishes one port, 8080, from a separate listener that answers `GET /health` with `200 ok` and everything else with `404`. It is liveness only and reports no engine state: it stays `200` while the process accepts connections, even if an engine worker has died or the feed has stalled, so Fly restarts a crashed process but not a wedged engine. Watch feed and observer timestamps (see "Things to check") instead of reading a passing check as "working". A health check driven by an engine heartbeat is not implemented. The dashboard stays bound to `127.0.0.1:8807` inside the machine and is not routed by Fly, so it is not reachable from the internet. To look at it, open a shell in the machine and make the request from there (the image has no `curl`; `bash` can open the socket itself):
 
 ```sh
 fly ssh console --app polyquant-engine
@@ -68,6 +68,8 @@ fly logs --app polyquant-engine
 
 The log should show `[health] GET /health on 0.0.0.0:8080` and the engine starting in `dry` mode. The image has not been built or run as part of the change that added these files; treat the first deploy as the first test, and confirm the health check passes before relying on it.
 
+The build context is an allowlist (`.dockerignore`): only the paths the `Dockerfile` copies are uploaded to the builder, so a populated file elsewhere in the tree is not sent. If you add a `COPY`, add its source to `.dockerignore`; `deploy/test_dockerignore.py` fails until you do.
+
 The container starts as root only to hand the freshly mounted volume to the service user, then `entrypoint.sh` drops to uid 10001 before it executes the engine.
 
 ## Things to check
@@ -78,5 +80,6 @@ The container starts as root only to hand the freshly mounted volume to the serv
 - Correct funding basis before interpreting P&L.
 - Guardian and watcher journals, notification delivery, and writable state paths.
 - Venue-resting orders independently of dashboard connection status.
+- A flatten that reports `flatten_deferred` has sold nothing: the wallet's positions could not be read, and it retries every second until the request expires after 60 seconds. `flatten_unpriced` and a non-zero `positions_unpriced` on `flatten_done` name held tokens the read did not list; they were not sold and are still held.
 
 Engine logs go to journald through the service template. Configure bounded journal retention on the host. The provided logrotate template covers file-based observer logs; adjust paths before installing it. Never commit logs, screenshots, backup archives, or portfolio exports to report a bug. Use a synthetic reproduction.

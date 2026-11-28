@@ -18,7 +18,7 @@ Only examples ship. Do not commit any populated layer. The bot does not load `.e
 | Key | Default | Meaning |
 | --- | --- | --- |
 | `bot.builder_code` | none | Optional builder attribution: `0x` followed by exactly 64 hex characters. It is signed into every order and sent in the posted order. Leave it out for no builder (all zeros), which is what orders carried before this key existed. A malformed value stops the engine at startup rather than at the first order. |
-| `bot.activity_poll_secs` | `600` | Seconds between re-reads of each leader's recent Data API activity, which rebuilds the political-market exclusion set for lanes with `exclude_political`. Allowed range is 10 to 86400. |
+| `bot.activity_poll_secs` | `600` | Seconds between re-reads of each leader's recent Data API activity, which refreshes the political-market exclusion set for lanes with `exclude_political`. The set only shrinks when every such leader's read succeeded and reached the end of its feed; a failed or partial refresh adds conditions and removes none, and one page of recent activity is all an active leader gives, so in practice the set accumulates. Allowed range is 10 to 86400. |
 
 `HEALTH_PORT` is an environment variable, not a config key. It is for hosted deployments only: when set, the engine starts a listener on all interfaces that answers `GET /health` and nothing else. Unset, no such listener exists. See [Operations](OPERATIONS.md).
 
@@ -28,7 +28,11 @@ The engine reads leader activity, trades and positions from Polymarket's Data AP
 
 A read is complete only when the server says there is nothing further. A read that hits the page budget, fails partway, or does not come back as a v2 response is incomplete, and an incomplete read never closes a position or reconciles holdings. A v1-style bare array is a failed read, not an empty portfolio.
 
-v2 ignores a size-threshold filter, so the engine applies the threshold after reading. v1's switch for including archived positions has no v2 counterpart; the engine uses the positions v2 returns by default (open positions, including redeemable ones).
+v2 has no size-threshold filter, so the engine applies the threshold after reading. That cannot go below v2's own server-side dust floor: the spec says holdings are filtered at 0.1 shares by default and documents no way to lower it, so a holding under 0.1 shares is most likely invisible to every positions read, including the zero-balance check behind a redemption booking. Less than $0.10 per token is at stake; the engine does not check token balances on chain.
+
+v1's `includeArchived=true` does have a v2 counterpart: `include_archived=true` on `/v2/positions` adds positions on archived markets (accepted with the default open set and with redeemable, rejected with `status=CLOSED`, which the engine never requests). The engine sends it wherever a token missing from the rows would be read as "not held" or "the leader exited": the settlement snapshot, the reconciliation snapshot, boot reconciliation, and every leader snapshot (lane seeding and reactivation, merge pairing, reanchoring, the sweep). The remaining own-wallet reads (dashboard and matchup views, the custody audit, portfolio value, flatten and orphan-sweep pricing, the sweep's own candidate list, merge verification, the redeemable-payout poll) use v2's default view: they price, display or alarm, or only act on tokens they list, so an archived token missing from them is skipped rather than released or sold. v2 silently ignores a parameter it does not know, so the v1 spelling `includeArchived` does nothing.
+
+The sweep builds its picture of a leader's holdings only from a read that reached the end of the leader's positions. A failed read, or a leader with more positions than one page, skips that lane for the cycle (`sweep_skip`, reason `leader_positions_unavailable`) instead of treating the missing tokens as a flat leader.
 
 ## Sizing
 

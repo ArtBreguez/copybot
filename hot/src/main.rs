@@ -6890,6 +6890,10 @@ older history is not covered and may require offline reconciliation"
                 if todo.is_empty() {
                     continue;
                 }
+                // The "0" threshold filters nothing below v2's own 0.1-share dust floor, so a
+                // residual under 0.1 shares of a redeemed token is invisible to `confirms_zero`
+                // (less than $0.10 per token; an on-chain balance check would be the hard proof).
+                // `include_archived` is true so a token held on an archived market can still veto.
                 let settlement_snapshot = copybot_hot::positions::fetch(
                     &http, copybot_hot::dataapi::BASE, &fund, "0",
                     true,
