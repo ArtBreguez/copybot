@@ -1,19 +1,21 @@
-# Keep populated configuration, keys, state and build output out of the build context.
-# Patterns without `**/` match only at the context root.
-.git
-.github
+# Allowlist. Everything is excluded, then only what deploy/fly/Dockerfile COPYs is let back in,
+# so a populated file in ANY directory (config, keys, ledgers, logs, archives, exports) can not
+# reach the remote builder. Keep the `!` lines equal to the Dockerfile's COPY sources;
+# deploy/test_dockerignore.py checks that, and that nothing populated slips through.
+*
+!rust-toolchain.toml
+!hot/Cargo.toml
+!hot/Cargo.lock
+!hot/src
+!hot/assets
+!hot/tests
+!deploy/dashboard/pool.html
+!deploy/fly/entrypoint.sh
+
+# Last match wins, so these stay excluded even inside an allowed directory.
 **/target
-docs
-scripts
-data
-run
-control
-archive
-logs
-ui-mockups
-deploy/copybot2.toml
-**/*.env
 **/.env*
+**/*.env
 **/*.pem
 **/*.key
 **/*.p12
@@ -22,3 +24,4 @@ deploy/copybot2.toml
 **/*.log
 **/*.db
 **/*.sqlite*
+**/*.local.*
