@@ -1735,6 +1735,14 @@ async fn main() {
             std::process::exit(2);
         }
     };
+    // The hosted deployment is dry-only; its config is a hand-edited secret that could have been
+    // copied from a live setup. Nothing else stops a live engine on a Fly machine.
+    if let Err(e) = copybot_hot::config::check_fly_mode(&root.bot.mode, |name| {
+        std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+    }) {
+        eprintln!("CONFIG ERROR: {e}");
+        std::process::exit(2);
+    }
     let lanes = match root.build_lanes() {
         Ok(l) => l,
         Err(e) => {

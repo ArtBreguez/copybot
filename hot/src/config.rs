@@ -64,6 +64,28 @@ impl Bot {
         Ok(())
     }
 }
+/// Setting this to `1` lets a Fly.io machine start in a mode other than `dry`.
+pub const ALLOW_LIVE_ON_FLY: &str = "COPYBOT_ALLOW_LIVE_ON_FLY";
+/// Fly sets these on every machine it starts.
+pub const FLY_MARKERS: [&str; 2] = ["FLY_APP_NAME", "FLY_MACHINE_ID"];
+/// The hosted deployment is dry-only, but `mode` comes from a secret that is edited by hand and
+/// can be copied from a live config. On a Fly machine (either marker variable is set, even if
+/// empty) refuse any mode but `dry` unless [`ALLOW_LIVE_ON_FLY`] is exactly `1`. `env` returns a
+/// variable's value, or `None` when it is not set.
+pub fn check_fly_mode(mode: &str, env: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    if mode == "dry" || !FLY_MARKERS.iter().any(|name| env(name).is_some()) {
+        return Ok(());
+    }
+    if env(ALLOW_LIVE_ON_FLY).as_deref() == Some("1") {
+        return Ok(());
+    }
+    Err(format!(
+        "refusing to start with mode = {mode:?} on Fly.io ({} is set): this deployment is \
+         dry-only. Set mode = \"dry\", or set {ALLOW_LIVE_ON_FLY}=1 to run another mode here \
+         on purpose",
+        FLY_MARKERS.join(" / ")
+    ))
+}
 fn dry() -> String {
     "dry".into()
 }
@@ -747,5 +769,59 @@ control_path = "run/operator.json"
         assert!((policy.caps.per_market_usd - 561.00).abs() < 0.01);
         assert!((policy.caps.max_usd_per_fill - 233.77).abs() < 0.01);
         assert!((policy.caps.daily_usd - 654.50).abs() < 0.01);
+    }
+
+    fn env_of<'a>(vars: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| vars.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string())
+    }
+
+    #[test]
+    fn a_non_dry_mode_is_refused_on_fly_unless_explicitly_allowed() {
+        for marker in ["FLY_APP_NAME", "FLY_MACHINE_ID"] {
+            for mode in ["live", "shadow", "Dry", ""] {
+                let err = check_fly_mode(mode, env_of(&[(marker, "polyquant-engine")]))
+                    .expect_err(&format!("{mode:?} must be refused with {marker} set"));
+                assert!(err.contains("COPYBOT_ALLOW_LIVE_ON_FLY"), "the error names the opt-in: {err}");
+            }
+            // An empty marker still means Fly.
+            assert!(check_fly_mode("live", env_of(&[(marker, "")])).is_err());
+            // Dry always starts.
+            assert!(check_fly_mode("dry", env_of(&[(marker, "x")])).is_ok());
+            // Only the exact opt-in value lifts the guard.
+            assert!(check_fly_mode("live", env_of(&[(marker, "x"), (ALLOW_LIVE_ON_FLY, "1")])).is_ok());
+            for not_one in ["0", "true", "yes", "", "11"] {
+                assert!(
+                    check_fly_mode("live", env_of(&[(marker, "x"), (ALLOW_LIVE_ON_FLY, not_one)])).is_err(),
+                    "{not_one:?} is not the opt-in"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn off_fly_every_mode_starts_as_before() {
+        for mode in ["dry", "shadow", "live", "anything"] {
+            assert!(check_fly_mode(mode, env_of(&[])).is_ok());
+            // The opt-in alone, without a Fly marker, changes nothing.
+            assert!(check_fly_mode(mode, env_of(&[(ALLOW_LIVE_ON_FLY, "1")])).is_ok());
+        }
+    }
+
+    #[test]
+    fn a_config_with_no_mode_key_is_dry_and_so_passes_on_fly() {
+        let text = with_bot_lines("").replacen("mode = \"dry\"\n", "", 1);
+        assert!(!text.contains("mode = \"dry\"\nclob_host"), "the [bot] mode key is gone");
+        let root = Root::parse(&text, "test").expect("mode is optional");
+        assert_eq!(root.bot.mode, "dry", "serde default");
+        assert!(check_fly_mode(&root.bot.mode, env_of(&[("FLY_APP_NAME", "polyquant-engine")])).is_ok());
+    }
+
+    #[test]
+    fn a_config_copied_from_a_live_setup_loads_but_is_refused_on_fly() {
+        let text = with_bot_lines("").replacen("mode = \"dry\"", "mode = \"live\"", 1);
+        let root = Root::parse(&text, "test").expect("a live config is a valid config");
+        assert_eq!(root.bot.mode, "live");
+        assert!(check_fly_mode(&root.bot.mode, env_of(&[("FLY_MACHINE_ID", "148e")])).is_err());
+        assert!(check_fly_mode(&root.bot.mode, env_of(&[])).is_ok(), "off Fly it is untouched");
     }
 }
