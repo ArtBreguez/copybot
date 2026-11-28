@@ -636,6 +636,16 @@ control_path = "run/operator.json"
     }
 
     #[test]
+    fn the_shipped_example_parses_through_the_real_loader_and_stays_dry() {
+        let text = include_str!("../../deploy/copybot2.example.toml");
+        let root = Root::parse(text, "copybot2.example.toml").expect("the example must load");
+        assert_eq!(root.bot.mode, "dry");
+        assert_eq!(root.bot.activity_poll_secs, DEFAULT_ACTIVITY_POLL_SECS);
+        assert_eq!(root.bot.builder().unwrap(), crate::order::NO_BUILDER);
+        assert!(root.lane.iter().all(|l| !l.enabled), "no lane may ship enabled");
+    }
+
+    #[test]
     fn a_config_without_a_builder_code_behaves_exactly_as_before() {
         let root = Root::parse(&with_bot_lines(""), "test").expect("old configs must still load");
         assert_eq!(root.bot.builder_code, None);

@@ -13,6 +13,23 @@ The engine retains its existing TOML configuration format; runtime operator and 
 
 Only examples ship. Do not commit any populated layer. The bot does not load `.env` files automatically; the service templates use systemd's `EnvironmentFile` mechanism.
 
+## Bot keys for the Data API and order attribution
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `bot.builder_code` | none | Optional builder attribution: `0x` followed by exactly 64 hex characters. It is signed into every order and sent in the posted order. Leave it out for no builder (all zeros), which is what orders carried before this key existed. A malformed value stops the engine at startup rather than at the first order. |
+| `bot.activity_poll_secs` | `600` | Seconds between re-reads of each leader's recent Data API activity, which rebuilds the political-market exclusion set for lanes with `exclude_political`. Allowed range is 10 to 86400. |
+
+`HEALTH_PORT` is an environment variable, not a config key. It is for hosted deployments only: when set, the engine starts a listener on all interfaces that answers `GET /health` and nothing else. Unset, no such listener exists. See [Operations](OPERATIONS.md).
+
+## Data API
+
+The engine reads leader activity, trades and positions from Polymarket's Data API v2 (`/v2/activity`, `/v2/trades`, `/v2/positions`), as do the Python observers. Data API v1 was shut down on 2026-11-02 and answers HTTP 410; nothing here calls it. Reads follow cursors within each caller's existing page budget.
+
+A read is complete only when the server says there is nothing further. A read that hits the page budget, fails partway, or does not come back as a v2 response is incomplete, and an incomplete read never closes a position or reconciles holdings. A v1-style bare array is a failed read, not an empty portfolio.
+
+v2 ignores a size-threshold filter, so the engine applies the threshold after reading. v1's switch for including archived positions has no v2 counterpart; the engine uses the positions v2 returns by default (open positions, including redeemable ones).
+
 ## Sizing
 
 `mode = "pct"` uses a fractional copy percentage: `0.005` means 0.5%, not 5%. `shares` and `usd` are also accepted by the existing parser. Percentage copying is subject to minimum order sizes, budgets, execution prices, and the configured exit policy; it is not a guarantee of an exact share ratio.

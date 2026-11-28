@@ -12,6 +12,10 @@ ledger_path = "data/ledger.jsonl"
 signal_guard_path = "data/signal-guard.jsonl"
 recycle_secs = 0
 race_h2 = true
+# Seconds between re-reads of each leader's recent Data API activity (10 to 86400).
+activity_poll_secs = 600
+# Optional order attribution: "0x" followed by 64 hex characters. Leave it out for no builder.
+# builder_code = "0x<64 hex characters>"
 
 [[feed]]
 name = "primary"
