@@ -172,16 +172,20 @@ mod tests {
 }
 /// Read every position the wallet holds (Data API v2, cursor-walked). `size_threshold` is the
 /// v1 `sizeThreshold` value; v2 has no such filter, so it is applied after the fetch.
+/// `include_archived` sends v2's `include_archived=true`: without it, positions on archived
+/// markets are absent from the rows, and every reader here treats an absent token as "not
+/// held". Pass it wherever that reading drives a decision about a token.
 pub async fn fetch(
     http: &reqwest::Client,
     base: &str,
     user: &str,
     size_threshold: &str,
+    include_archived: bool,
     now: i64,
 ) -> Positions {
     let plan = crate::dataapi::Plan {
         endpoint: crate::dataapi::Endpoint::Positions,
-        query: crate::dataapi::positions_query(user, false),
+        query: crate::dataapi::positions_query(user, false, include_archived),
         limit: PAGE,
         max_pages: MAX_PAGES,
         retries: 0,

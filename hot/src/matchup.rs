@@ -150,8 +150,13 @@ impl Matchup {
         him: &str,
         lane_epoch: Option<i64>,
     ) -> serde_json::Value {
-        let our_pos = crate::dataapi::positions_page(http, DATA_API, us, "0.01", false).await;
-        let his_pos = crate::dataapi::positions_page(http, DATA_API, him, "0.01", false).await;
+        // Display only, so the default (non-archived) view, which also matches /v2/value.
+        let our_pos = crate::dataapi::positions_page(http, DATA_API, us, "0.01", false, false)
+            .await
+            .map(|page| page.rows);
+        let his_pos = crate::dataapi::positions_page(http, DATA_API, him, "0.01", false, false)
+            .await
+            .map(|page| page.rows);
         let (our_pos, his_pos) = match (our_pos, his_pos) {
             (Ok(a), Ok(b)) => (a, b),
             (a, b) => {

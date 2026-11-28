@@ -1,3 +1,5 @@
+use crate::dataapi::PositionsPage;
+use std::collections::HashMap;
 #[derive(Debug, Clone, PartialEq)]
 pub enum SweepAction {
     Skip { why: &'static str },
@@ -39,6 +41,36 @@ pub fn observation_to_store(
         }
         _ => (now, target, excess),
     }
+}
+/// The leader's holdings as the sweep reads them, token -> (shares, average price).
+///
+/// A token missing from this map reads as "the leader is flat" (`SweepInputs::leader`
+/// <= 1e-9), which after the confirmation window sells our whole copy. The map is therefore
+/// only available when the read reached the end of the leader's feed. A failed read, or a page
+/// with a cursor still pending (the first 500 positions of a larger portfolio), gives
+/// `Err(detail)` and the sweep must skip the lane rather than act on a partial picture.
+pub fn leader_holdings(
+    read: Result<PositionsPage, String>,
+) -> Result<HashMap<String, (f64, f64)>, String> {
+    let page = read.map_err(|why| format!("read failed: {why}"))?;
+    if !page.exhausted {
+        return Err(
+            "only the first page of the leader's positions was read; more are pending".into(),
+        );
+    }
+    let number = |v: &serde_json::Value| {
+        v.as_f64().or_else(|| v.as_str().and_then(|x| x.parse().ok())).unwrap_or(0.0)
+    };
+    Ok(
+        page
+            .rows
+            .iter()
+            .filter_map(|p| {
+                let token = p["asset"].as_str()?.to_string();
+                Some((token, (number(&p["size"]), number(&p["avgPrice"]))))
+            })
+            .collect(),
+    )
 }
 pub fn decide(i: &SweepInputs) -> SweepAction {
     if i.redeemable {
@@ -378,5 +410,41 @@ malfunction — selling it was the ratchet",
             ..base()
         };
         assert!(matches!(decide(& flat), SweepAction::Observe { .. }), "59s is not 60s");
+    }
+    fn page(rows: Vec<serde_json::Value>, exhausted: bool) -> PositionsPage {
+        PositionsPage { rows, exhausted }
+    }
+    fn leader_row(token: &str) -> serde_json::Value {
+        serde_json::json!({ "asset": token, "size": "250.5", "avgPrice": 0.4 })
+    }
+    #[test]
+    fn a_leader_map_is_available_only_when_the_feed_was_read_to_its_end() {
+        let full = leader_holdings(Ok(page(vec![leader_row("tok-a")], true))).unwrap();
+        assert_eq!(full.get("tok-a"), Some(&(250.5, 0.4)), "string sizes parse like numbers");
+        let prefix = leader_holdings(Ok(page(vec![leader_row("tok-a")], false)));
+        assert!(prefix.is_err(), "a page with a cursor pending is a prefix, not the portfolio");
+        assert!(leader_holdings(Err("http 503".into())).is_err());
+        let rowless = leader_holdings(Ok(page(vec![serde_json::json!({ "size": 1.0 })], true)));
+        assert!(rowless.unwrap().is_empty(), "a row with no asset is skipped, not fatal");
+    }
+    #[test]
+    fn a_token_beyond_the_first_page_is_never_read_as_the_leader_being_flat() {
+        // We hold tok-z. The leader holds it too, but on a portfolio longer than one page it
+        // sits past row 500 and is absent from the first page.
+        let first_page = vec![leader_row("tok-a")];
+        let ours = |leader: f64| SweepInputs {
+            leader,
+            owned: 100.0,
+            physical: 100.0,
+            prior: Some((120, 0.0, 100.0)),
+            ..base()
+        };
+        // Exhausted: the absence is real, the leader is flat and the confirmed sale proceeds.
+        let believed = leader_holdings(Ok(page(first_page.clone(), true))).unwrap();
+        let (leader, _) = believed.get("tok-z").copied().unwrap_or((0.0, 0.0));
+        assert!(matches!(decide(&ours(leader)), SweepAction::Sell { why: "leader_flat", .. }));
+        // Not exhausted: there is no map at all, so no `leader` value can be derived and the
+        // caller skips the lane.
+        assert!(leader_holdings(Ok(page(first_page, false))).is_err());
     }
 }

@@ -16,9 +16,14 @@
 //! absent field as "skip this row" or "fail closed".
 //!
 //! Server-side filters are validated by the API only where they exist: unknown query
-//! parameters are silently ignored, so a misspelled filter returns unfiltered data with a 200.
-//! `size_threshold` and the archived switches have no effect on v2; the size threshold is
-//! therefore applied here, after the fetch, by [`keep_size_at_least`].
+//! parameters are silently ignored, so a misspelled filter returns unfiltered data with a 200
+//! (`includeArchived=true` is such a misspelling: it is v1's name, and v2 ignores it).
+//! `size_threshold` has no v2 counterpart, so the size threshold is applied here, after the
+//! fetch, by [`keep_size_at_least`]. v1's `includeArchived=true` does have one:
+//! `include_archived=true` on `/v2/positions` adds positions on archived markets (default
+//! false; accepted with `OPEN` and `REDEEMABLE`, rejected with `CLOSED`). It only changes the
+//! result for a wallet that holds such positions, so an identical first page on another wallet
+//! proves nothing. [`positions_query`] is the one place that spells it.
 
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -173,16 +178,32 @@ pub fn page_url(
 /// `user=..` for a positions request. `redeemable_only` maps v1's `redeemable=true` onto v2's
 /// `status=REDEEMABLE`; without it v2 returns its default `OPEN` set, which already includes
 /// redeemable rows.
-pub fn positions_query(user: &str, redeemable_only: bool) -> String {
+///
+/// `include_archived` maps v1's `includeArchived=true` onto v2's `include_archived=true`
+/// ("also include positions on archived markets", default false). It is only ever combined
+/// with `OPEN` (the default) or `REDEEMABLE`; the API rejects it together with
+/// `status=CLOSED`, and this function can not produce `CLOSED`.
+pub fn positions_query(user: &str, redeemable_only: bool, include_archived: bool) -> String {
+    let mut query = format!("user={user}");
     if redeemable_only {
-        format!("user={user}&status=REDEEMABLE")
-    } else {
-        format!("user={user}")
+        query.push_str("&status=REDEEMABLE");
     }
+    if include_archived {
+        query.push_str("&include_archived=true");
+    }
+    query
 }
 
-/// v1's `sizeThreshold` filter, applied client-side. A row whose size is absent or not
-/// parseable is kept: the readers fail closed on such rows, and this filter must not decide.
+/// Client-side floor on a row's size. v2 has no `size_threshold`, but it applies its own
+/// dust floor server-side: the spec says `filter_amount` "defaults to the 0.1 dust floor" and
+/// documents no way to go below it. So a threshold under 0.1 shares filters nothing here (this
+/// function can only drop rows the server already returned), and a holding under 0.1 shares
+/// is most likely invisible to every positions read, including the zero-confirmation behind a
+/// redemption booking (`Positions::confirms_zero`). Less than $0.10 per token is at stake. The
+/// only hard guarantee is an on-chain balance check, which this adapter does not make.
+///
+/// A row whose size is absent or not parseable is kept: the readers fail closed on such rows,
+/// and this filter must not decide.
 pub fn keep_size_at_least(rows: &mut Vec<Value>, threshold: f64) {
     rows.retain(|row| {
         let size = row["size"]
@@ -292,28 +313,50 @@ where
 }
 
 /// One page of a wallet's positions in the v1 shape, with the size threshold applied.
-/// Callers that used to read a single v1 page (`limit=500`) keep exactly that scope.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PositionsPage {
+    pub rows: Vec<Value>,
+    /// True only when the server had nothing further after this page. A page that is not
+    /// exhausted is a prefix of the portfolio: a token absent from it may still be held, so
+    /// it can not be read as "not held" or "the wallet is flat in it".
+    pub exhausted: bool,
+}
+
+/// The single-page plan behind [`positions_page`]: `limit=500`, one request, no retry.
+pub fn positions_page_plan(user: &str, redeemable_only: bool, include_archived: bool) -> Plan {
+    Plan {
+        endpoint: Endpoint::Positions,
+        query: positions_query(user, redeemable_only, include_archived),
+        limit: 500,
+        max_pages: 1,
+        retries: 0,
+    }
+}
+
+/// Turn the walk of a [`positions_page_plan`] into a page: a failure is an error, never an
+/// empty page, and `exhausted` is carried through.
+pub fn positions_page_from_walk(walked: Walk, size_threshold: &str) -> Result<PositionsPage, String> {
+    if let Some((_, why)) = walked.failed {
+        return Err(why);
+    }
+    let mut rows = walked.rows;
+    keep_size_at_least(&mut rows, size_threshold.parse().unwrap_or(0.0));
+    Ok(PositionsPage { rows, exhausted: walked.exhausted })
+}
+
+/// One page of a wallet's positions in the v1 shape, with the size threshold applied.
+/// Callers that used to read a single v1 page (`limit=500`) keep exactly that scope; the
+/// caller decides what to do when the page is not `exhausted`.
 pub async fn positions_page(
     http: &reqwest::Client,
     base: &str,
     user: &str,
     size_threshold: &str,
     redeemable_only: bool,
-) -> Result<Vec<Value>, String> {
-    let plan = Plan {
-        endpoint: Endpoint::Positions,
-        query: positions_query(user, redeemable_only),
-        limit: 500,
-        max_pages: 1,
-        retries: 0,
-    };
-    let walked = walk(http, base, &plan).await;
-    if let Some((_, why)) = walked.failed {
-        return Err(why);
-    }
-    let mut rows = walked.rows;
-    keep_size_at_least(&mut rows, size_threshold.parse().unwrap_or(0.0));
-    Ok(rows)
+    include_archived: bool,
+) -> Result<PositionsPage, String> {
+    let plan = positions_page_plan(user, redeemable_only, include_archived);
+    positions_page_from_walk(walk(http, base, &plan).await, size_threshold)
 }
 
 #[cfg(test)]
@@ -477,8 +520,68 @@ mod tests {
         );
         assert!(!first.contains("offset") && !next.contains("offset"));
         assert!(page_url("https://x", Endpoint::Trades, "user=u", 5000, None).ends_with("limit=1000"));
-        assert_eq!(positions_query("0xabc", true), "user=0xabc&status=REDEEMABLE");
-        assert_eq!(positions_query("0xabc", false), "user=0xabc");
+    }
+
+    #[test]
+    fn positions_query_spells_the_v2_filters_and_never_the_v1_names() {
+        assert_eq!(positions_query("0xabc", false, false), "user=0xabc");
+        assert_eq!(positions_query("0xabc", true, false), "user=0xabc&status=REDEEMABLE");
+        assert_eq!(
+            positions_query("0xabc", false, true),
+            "user=0xabc&include_archived=true"
+        );
+        assert_eq!(
+            positions_query("0xabc", true, true),
+            "user=0xabc&status=REDEEMABLE&include_archived=true"
+        );
+        for redeemable in [false, true] {
+            for archived in [false, true] {
+                let q = positions_query("0xabc", redeemable, archived);
+                // v2 silently ignores unknown parameters, so a v1 spelling would be a no-op.
+                assert!(!q.contains("includeArchived") && !q.contains("sizeThreshold"), "{q}");
+                // include_archived is rejected by the API together with status=CLOSED.
+                assert!(!q.contains("CLOSED"), "{q}");
+                assert_eq!(q.contains("include_archived=true"), archived, "{q}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_positions_page_plan_is_one_request_of_500_with_the_archived_switch() {
+        let plan = positions_page_plan("0xabc", false, true);
+        assert_eq!(plan.endpoint, Endpoint::Positions);
+        assert_eq!((plan.limit, plan.max_pages, plan.retries), (500, 1, 0));
+        assert_eq!(
+            page_url("https://x", plan.endpoint, &plan.query, plan.limit, None),
+            "https://x/v2/positions?user=0xabc&include_archived=true&limit=500"
+        );
+        let plain = positions_page_plan("0xabc", false, false);
+        assert_eq!(
+            page_url("https://x", plain.endpoint, &plain.query, plain.limit, None),
+            "https://x/v2/positions?user=0xabc&limit=500"
+        );
+    }
+
+    fn walked(rows: Vec<Value>, exhausted: bool, failed: Option<(usize, String)>) -> Walk {
+        Walk { page_lens: vec![rows.len()], rows, failed, exhausted }
+    }
+
+    #[test]
+    fn a_positions_page_reports_whether_the_feed_was_read_to_its_end() {
+        let rows = vec![json!({ "asset": "a", "size": 3.0 }), json!({ "asset": "b", "size": 0.00005 })];
+        let full = positions_page_from_walk(walked(rows.clone(), true, None), "0.0001").unwrap();
+        assert!(full.exhausted);
+        assert_eq!(full.rows.len(), 1, "the size threshold is still applied");
+        // A page with a cursor still pending is a prefix, and says so.
+        let prefix = positions_page_from_walk(walked(rows, false, None), "0").unwrap();
+        assert!(!prefix.exhausted);
+        assert_eq!(prefix.rows.len(), 2);
+        // A failed read is an error, never an empty page, even with rows from earlier pages.
+        let failed = positions_page_from_walk(
+            walked(vec![json!({ "asset": "a", "size": 1.0 })], false, Some((0, "http 503".into()))),
+            "0",
+        );
+        assert_eq!(failed, Err("http 503".to_string()));
     }
 
     #[test]

@@ -1441,6 +1441,7 @@ async fn reactivate_lane(
             copybot_hot::dataapi::BASE,
             &leader,
             "0.0001",
+            true,
             copybot_hot::ledger::now_secs(),
         )
         .await;
@@ -2357,6 +2358,7 @@ the rescue ladder. Attribute it, or flatten by hand, rather than leaving it."
                         copybot_hot::dataapi::BASE,
                         &w,
                         "0.01",
+                        true,
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -2720,6 +2722,7 @@ still be holding something, check that the funder address is right."
                         copybot_hot::dataapi::BASE,
                         &f2,
                         "0.01",
+                        false,
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -3456,6 +3459,7 @@ declared net external funding (deposits - withdrawals); independent of lane allo
                                                     copybot_hot::dataapi::BASE,
                                                     &funder2,
                                                     "0.0001",
+                                                    false,
                                                     now_s,
                                                 ),
                                             )
@@ -4454,15 +4458,18 @@ derived but are NOT accepted; every order would be refused. Refusing to continue
                 };
                 let Some(cr) = creds3.as_ref() else { continue };
                 let Some(key) = pk3.as_ref() else { continue };
-                let Ok(ours_rows) = copybot_hot::dataapi::positions_page(
+                // Our own page only lists candidates to sell: a token past the first page is
+                // simply not considered this cycle, which errs towards not selling.
+                let Ok(ours_page) = copybot_hot::dataapi::positions_page(
                         &http,
                         copybot_hot::dataapi::BASE,
                         &f3,
                         "0.0001",
                         false,
+                        false,
                     )
                     .await else { continue };
-                let ours = &ours_rows;
+                let ours = &ours_page.rows;
                 for lane in r3.snapshot().iter() {
                     let name = lane.cfg.name.clone();
                     if !lane.state.armed.load(Ordering::Relaxed) {
@@ -4476,46 +4483,31 @@ derived but are NOT accepted; every order would be refused. Refusing to continue
                         continue;
                     }
                     let leader = format!("0x{}", hex::encode(lane.cfg.wallet20));
-                    let his = match copybot_hot::dataapi::positions_page(
-                            &http,
-                            copybot_hot::dataapi::BASE,
-                            &leader,
-                            "0.0001",
-                            false,
-                        )
-                        .await
-                    {
-                        Ok(rows) => {
-                            Some(
-                                rows
-                                    .iter()
-                                    .filter_map(|p| {
-                                        let token = p["asset"].as_str()?.to_string();
-                                        let size = p["size"]
-                                            .as_f64()
-                                            .or_else(|| p["size"].as_str().and_then(|x| x.parse().ok()))
-                                            .unwrap_or(0.0);
-                                        let avg = p["avgPrice"]
-                                            .as_f64()
-                                            .or_else(|| {
-                                                p["avgPrice"].as_str().and_then(|x| x.parse().ok())
-                                            })
-                                            .unwrap_or(0.0);
-                                        Some((token, (size, avg)))
-                                    })
-                                    .collect::<std::collections::HashMap<_, _>>(),
+                    // A token missing from `his` reads as "the leader is flat", so the map
+                    // exists only for a read that reached the end of the leader's positions.
+                    let his = copybot_hot::sweep::leader_holdings(
+                        copybot_hot::dataapi::positions_page(
+                                &http,
+                                copybot_hot::dataapi::BASE,
+                                &leader,
+                                "0.0001",
+                                false,
+                                true,
                             )
+                            .await,
+                    );
+                    let his = match his {
+                        Ok(map) => map,
+                        Err(detail) => {
+                            e3.emit(
+                                serde_json::json!(
+                                    { "t" : now_ms(), "ev" : "sweep_skip", "lane" : name,
+                                    "reason" : "leader_positions_unavailable", "detail" :
+                                    detail }
+                                ),
+                            );
+                            continue;
                         }
-                        Err(_) => None,
-                    };
-                    let Some(his) = his else {
-                        e3.emit(
-                            serde_json::json!(
-                                { "t" : now_ms(), "ev" : "sweep_skip", "lane" : name,
-                                "reason" : "leader_positions_unavailable" }
-                            ),
-                        );
-                        continue;
                     };
                     let held = c3.lock().unwrap().ledger.holdings(&name);
                     for p in ours {
@@ -4806,6 +4798,9 @@ derived but are NOT accepted; every order would be refused. Refusing to continue
                 .build()
                 .unwrap_or_default();
             let mut done: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+            // Intents already reported as waiting on the Data API, so the error row is written
+            // once per intent while the event repeats every tick.
+            let mut deferral_noted: std::collections::HashSet<(String, i64)> = Default::default();
             loop {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let mut boxes: Vec<String> = r4
@@ -4892,14 +4887,68 @@ SOLD — the wallet still holds everything it held before.",
                         continue;
                     }
                 };
-                done.insert(intent.lane.clone(), intent.ts);
+                // Hybrid and panic need our own positions for marks and the exchange each token
+                // trades on. They are read BEFORE the intent is consumed or the lane retired: a
+                // failed read must defer the whole flatten, never look like an empty portfolio.
+                let needs_positions = mode != copybot_hot::flatten::Mode::Graceful
+                    && creds4.as_ref().is_some() && pk4.as_ref().is_some();
+                let own = match copybot_hot::flatten::begin(
+                        &mut done,
+                        &intent,
+                        needs_positions,
+                        async {
+                            copybot_hot::dataapi::positions_page(
+                                    &http,
+                                    copybot_hot::dataapi::BASE,
+                                    &f4,
+                                    "0.0001",
+                                    false,
+                                    false,
+                                )
+                                .await
+                                .map(|page| page.rows)
+                        },
+                        || lane.state.retired.store(true, Ordering::Relaxed),
+                    )
+                    .await
+                {
+                    copybot_hot::flatten::Begin::Started(book) => book,
+                    copybot_hot::flatten::Begin::Deferred(why) => {
+                        e4.emit(
+                            serde_json::json!(
+                                { "t" : now_ms(), "ev" : "flatten_deferred", "lane" : intent
+                                .lane, "mode" : intent.mode, "reason" : why, "severity" :
+                                "warn" }
+                            ),
+                        );
+                        if deferral_noted.insert((intent.lane.clone(), intent.ts)) {
+                            copybot_hot::errors::record(
+                                &err4,
+                                &copybot_hot::errors::ErrorRow {
+                                    t: copybot_hot::ledger::now_secs(),
+                                    lane: intent.lane.clone(),
+                                    kind: "flatten".into(),
+                                    detail: format!("flatten deferred: positions read failed: {why}"),
+                                    human: format!(
+                                        "A {} flatten of {} is waiting: this wallet's positions \
+could not be read ({why}). NOTHING HAS BEEN SOLD YET. It retries every second and expires {} \
+seconds after it was requested; ask again if it does.",
+                                        intent.mode, intent.lane,
+                                        copybot_hot::flatten::INTENT_TTL_SECS
+                                    ),
+                                    severity: "warn".into(),
+                                },
+                            );
+                        }
+                        continue;
+                    }
+                };
                 e4.emit(
                     serde_json::json!(
                         { "t" : now_ms(), "ev" : "flatten_start", "lane" : lane.cfg.name,
                         "mode" : mode.as_str() }
                     ),
                 );
-                lane.state.retired.store(true, Ordering::Relaxed);
                 let modestr = mode.as_str().to_string();
                 let laname = lane.cfg.name.clone();
                 let _ = reg4
@@ -4920,39 +4969,47 @@ SOLD — the wallet still holds everything it held before.",
                 let (Some(cr), Some(key)) = (creds4.as_ref(), pk4.as_ref()) else {
                     continue
                 };
-                let ours: Vec<serde_json::Value> = copybot_hot::dataapi::positions_page(
-                        &http,
-                        copybot_hot::dataapi::BASE,
-                        &f4,
-                        "0.0001",
-                        false,
-                    )
-                    .await
-                    .unwrap_or_default();
-                let mark_of = |tok: &str| -> f64 {
-                    ours.iter()
-                        .find(|p| p["asset"].as_str() == Some(tok))
-                        .and_then(|p| {
-                            p["curPrice"]
-                                .as_f64()
-                                .or_else(|| {
-                                    p["curPrice"].as_str().and_then(|x| x.parse().ok())
-                                })
-                        })
-                        .unwrap_or(0.0)
-                };
                 let held = c4.lock().unwrap().ledger.holdings(&lane.cfg.name);
+                // A held token the read did not quote is never signed: no guessed mark, no
+                // guessed exchange. It is reported below instead.
+                let plan = copybot_hot::flatten::plan_sales(
+                    mode,
+                    &held,
+                    &own,
+                    |tok| c4.lock().unwrap().ledger.avg_cost(&lane.cfg.name, tok),
+                );
+                if !plan.unpriced.is_empty() {
+                    e4.emit(
+                        serde_json::json!(
+                            { "t" : now_ms(), "ev" : "flatten_unpriced", "lane" : lane.cfg
+                            .name, "mode" : mode.as_str(), "tokens" : plan.unpriced,
+                            "severity" : "warn" }
+                        ),
+                    );
+                    copybot_hot::errors::record(
+                        &err4,
+                        &copybot_hot::errors::ErrorRow {
+                            t: copybot_hot::ledger::now_secs(),
+                            lane: lane.cfg.name.clone(),
+                            kind: "flatten".into(),
+                            detail: format!("flatten skipped unpriced tokens: {:?}", plan.unpriced),
+                            human: format!(
+                                "A {} flatten of {} did NOT sell {} token(s): the wallet's \
+positions did not list them, so there was no price or exchange to sign with. They are still held.",
+                                mode.as_str(), lane.cfg.name, plan.unpriced.len()
+                            ),
+                            severity: "warn".into(),
+                        },
+                    );
+                }
                 let mut sold = 0usize;
-                for (tok, sz) in held.iter() {
-                    if *sz <= 1e-9 {
-                        continue;
-                    }
-                    let mark = mark_of(tok);
-                    let avg = c4.lock().unwrap().ledger.avg_cost(&lane.cfg.name, tok);
-                    if !copybot_hot::flatten::should_sell(mode, mark, avg) {
-                        continue;
-                    }
-                    let px = if mark > 0.0 { mark } else { 0.02 };
+                for sale in plan.sales.iter() {
+                    let (tok, sz, px, neg) = (
+                        &sale.token,
+                        &sale.held,
+                        sale.price,
+                        sale.neg_risk,
+                    );
                     let (shares, limit) = if mode == copybot_hot::flatten::Mode::Panic {
                         copybot_hot::venue::dust_fak_terms(*sz, px)
                     } else {
@@ -4961,11 +5018,6 @@ SOLD — the wallet still holds everything it held before.",
                     if shares <= 0.0 {
                         continue;
                     }
-                    let neg = ours
-                        .iter()
-                        .find(|p| p["asset"].as_str() == Some(tok.as_str()))
-                        .and_then(|p| p["negativeRisk"].as_bool())
-                        .unwrap_or(false);
                     let (ma, ta) = copybot_hot::order::amounts(limit, shares, 1);
                     let ord = copybot_hot::order::Order {
                         salt: copybot_hot::order::safe_salt(now_ms()),
@@ -5080,7 +5132,8 @@ SOLD — the wallet still holds everything it held before.",
                 e4.emit(
                     serde_json::json!(
                         { "t" : now_ms(), "ev" : "flatten_done", "lane" : lane.cfg.name,
-                        "mode" : mode.as_str(), "positions_sold" : sold }
+                        "mode" : mode.as_str(), "positions_sold" : sold,
+                        "positions_unpriced" : plan.unpriced.len() }
                     ),
                 );
             }
@@ -5151,6 +5204,7 @@ legs, paying the book twice."
                         copybot_hot::dataapi::BASE,
                         &f5,
                         "0.0001",
+                        false,
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -5204,6 +5258,7 @@ legs, paying the book twice."
                             copybot_hot::dataapi::BASE,
                             &leader,
                             "0.0001",
+                            true,
                             copybot_hot::ledger::now_secs(),
                         )
                         .await;
@@ -5217,6 +5272,7 @@ legs, paying the book twice."
                                 copybot_hot::dataapi::BASE,
                                 &leader,
                                 "0.0001",
+                                true,
                                 copybot_hot::ledger::now_secs(),
                             )
                             .await;
@@ -5425,6 +5481,7 @@ refused the booking — holding the pair; do NOT sell, the shares are already go
                                                 copybot_hot::dataapi::BASE,
                                                 &f5,
                                                 "0.0001",
+                                                false,
                                                 copybot_hot::ledger::now_secs(),
                                             )
                                             .await;
@@ -5785,6 +5842,7 @@ naked exposure and is flattened regardless of the merge outcome"
                         copybot_hot::dataapi::BASE,
                         &user6,
                         "0.0001",
+                        false,
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -6493,6 +6551,7 @@ this as a bad read, not a mass cancellation",
                             copybot_hot::dataapi::BASE,
                             &spec.leader,
                             "0.0001",
+                            true,
                             copybot_hot::ledger::now_secs(),
                         )
                         .await;
@@ -6595,6 +6654,7 @@ this as a bad read, not a mass cancellation",
                         copybot_hot::dataapi::BASE,
                         &fund_ca,
                         "0.0001",
+                        false,
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -6705,8 +6765,9 @@ this as a bad read, not a mass cancellation",
                         &fund,
                         "0.0001",
                         true,
+                        false,
                     )
-                    .await else { continue };
+                    .await.map(|page| page.rows) else { continue };
                 let mut payout: std::collections::HashMap<String, f64> = Default::default();
                 for p in &rows {
                     let view = copybot_hot::settlement::PositionView {
@@ -6823,6 +6884,7 @@ older history is not covered and may require offline reconciliation"
                 }
                 let settlement_snapshot = copybot_hot::positions::fetch(
                     &http, copybot_hot::dataapi::BASE, &fund, "0",
+                    true,
                     copybot_hot::ledger::now_secs(),
                 ).await;
                 let lane_names: Vec<String> = rt
@@ -7041,6 +7103,7 @@ older history is not covered and may require offline reconciliation"
                         copybot_hot::dataapi::BASE,
                         &fund,
                         "0.0001",
+                        true,
                         (now_ms() / 1000) as i64,
                     )
                     .await;
@@ -7224,6 +7287,7 @@ loss are unchanged."
                         copybot_hot::dataapi::BASE,
                         &wallet,
                         "0",
+                        false,
                         copybot_hot::ledger::now_secs(),
                     )
                     .await;
@@ -7412,14 +7476,17 @@ and its age is real"
                             {
                                 set.insert(cid);
                             }
-                        }
-                    }
+                        },
+                    );
                 }
                 let n = set.len();
                 if let Ok(mut g) = pol.write() {
-                    *g = set;
+                    *g = refresh.set;
                 }
-                eprintln!("[politics] exclusion set refreshed: {n} conditions");
+                eprintln!(
+                    "[politics] exclusion set refreshed: {n} conditions ({})",
+                    if replaced { "replaced" } else { "merged: some leader read failed or was partial" }
+                );
             }
         });
     }

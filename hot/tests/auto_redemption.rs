@@ -335,8 +335,10 @@ async fn http_smoke_empty_portfolio_closes_but_http_failure_does_not() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let empty = envelope(None);
     let more = envelope(Some("c1"));
-    let first = "GET /v2/positions?user=synthetic-wallet&limit=500 ";
-    let second = "GET /v2/positions?user=synthetic-wallet&limit=500&cursor=c1 ";
+    // The settlement snapshot must ask for archived-market holdings (v1's includeArchived=true),
+    // under v2's own spelling; v2 silently ignores a parameter it does not know.
+    let first = "GET /v2/positions?user=synthetic-wallet&include_archived=true&limit=500 ";
+    let second = "GET /v2/positions?user=synthetic-wallet&include_archived=true&limit=500&cursor=c1 ";
     // (label, [(expected request line, status, body)], the empty portfolio is proven)
     let cases: Vec<(&str, Vec<(&str, &str, String)>, bool)> = vec![
         ("empty and complete", vec![(first, "200 OK", empty.clone())], true),
@@ -370,6 +372,7 @@ async fn http_smoke_empty_portfolio_closes_but_http_failure_does_not() {
                     let request = String::from_utf8(request).unwrap();
                     assert!(request.starts_with(line), "unexpected request: {request}");
                     assert!(!request.contains("offset"), "v2 is cursor-only");
+                    assert!(!request.contains("includeArchived"), "v1 spelling is ignored by v2");
                     let response = format!("HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
                     socket.write_all(response.as_bytes()).await.unwrap();
                 }
@@ -388,6 +391,7 @@ async fn http_smoke_empty_portfolio_closes_but_http_failure_does_not() {
             &base,
             "synthetic-wallet",
             "0",
+            true,
             r.ts,
         )
         .await;
