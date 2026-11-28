@@ -1748,6 +1748,7 @@ async fn main() {
     let sig_type = root.bot.signature_type;
     // Validated by Root::load, so this cannot fail; all zeros when no builder is set.
     let builder_code: [u8; 32] = root.bot.builder().expect("builder_code validated at load");
+    let activity_poll_secs = root.bot.activity_poll_secs;
     if addr20(&funder).is_err() || addr20(&signer).is_err() {
         eprintln!("CONFIG ERROR: funder/signer must be 20-byte hex addresses");
         std::process::exit(2);
@@ -7353,7 +7354,7 @@ and its age is real"
         let (pol, reg) = (politics.clone(), registry.clone());
         let hc = mk_client(false).unwrap_or_default();
         tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(600));
+            let mut tick = tokio::time::interval(Duration::from_secs(activity_poll_secs));
             loop {
                 tick.tick().await;
                 let leaders: Vec<String> = reg

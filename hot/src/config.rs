@@ -32,6 +32,17 @@ pub struct Bot {
     /// builder (all zeros), which is what every order carried before this key.
     #[serde(default)]
     pub builder_code: Option<String>,
+    /// Seconds between refreshes of each leader's recent Data API activity, which is how
+    /// the political-market exclusion set is rebuilt. Default 600.
+    #[serde(default = "dflt_activity_poll_secs")]
+    pub activity_poll_secs: u64,
+}
+pub const DEFAULT_ACTIVITY_POLL_SECS: u64 = 600;
+/// Keeps a typo from hammering the Data API, which allows about 3 requests per second per host.
+pub const MIN_ACTIVITY_POLL_SECS: u64 = 10;
+pub const MAX_ACTIVITY_POLL_SECS: u64 = 86_400;
+fn dflt_activity_poll_secs() -> u64 {
+    DEFAULT_ACTIVITY_POLL_SECS
 }
 impl Bot {
     /// The parsed `builder_code`, or all zeros when none is configured.
@@ -43,6 +54,13 @@ impl Bot {
     }
     pub fn validate(&self) -> Result<(), String> {
         self.builder()?;
+        if !(MIN_ACTIVITY_POLL_SECS..=MAX_ACTIVITY_POLL_SECS).contains(&self.activity_poll_secs) {
+            return Err(format!(
+                "activity_poll_secs must be between {MIN_ACTIVITY_POLL_SECS} and \
+                 {MAX_ACTIVITY_POLL_SECS}, got {}",
+                self.activity_poll_secs
+            ));
+        }
         Ok(())
     }
 }
@@ -622,6 +640,32 @@ control_path = "run/operator.json"
         let root = Root::parse(&with_bot_lines(""), "test").expect("old configs must still load");
         assert_eq!(root.bot.builder_code, None);
         assert_eq!(root.bot.builder().unwrap(), crate::order::NO_BUILDER);
+    }
+
+    #[test]
+    fn the_activity_poll_defaults_to_the_existing_cadence() {
+        let root = Root::parse(&with_bot_lines(""), "test").expect("old configs must still load");
+        assert_eq!(root.bot.activity_poll_secs, DEFAULT_ACTIVITY_POLL_SECS);
+        assert_eq!(DEFAULT_ACTIVITY_POLL_SECS, 600, "600s is the cadence before the key existed");
+    }
+
+    #[test]
+    fn a_configured_activity_poll_is_read() {
+        let root = Root::parse(&with_bot_lines("activity_poll_secs = 45"), "test").unwrap();
+        assert_eq!(root.bot.activity_poll_secs, 45);
+    }
+
+    #[test]
+    fn the_activity_poll_is_bounded_at_load() {
+        for bad in [0u64, MIN_ACTIVITY_POLL_SECS - 1, MAX_ACTIVITY_POLL_SECS + 1] {
+            let text = with_bot_lines(&format!("activity_poll_secs = {bad}"));
+            let err = Root::parse(&text, "cfg.toml").expect_err("must refuse");
+            assert!(err.contains("cfg.toml") && err.contains("activity_poll_secs"), "{err}");
+        }
+        for ok in [MIN_ACTIVITY_POLL_SECS, MAX_ACTIVITY_POLL_SECS] {
+            let text = with_bot_lines(&format!("activity_poll_secs = {ok}"));
+            assert!(Root::parse(&text, "cfg.toml").is_ok());
+        }
     }
 
     #[test]
