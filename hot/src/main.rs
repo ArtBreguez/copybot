@@ -7446,7 +7446,8 @@ and its age is real"
                 if leaders.is_empty() {
                     continue;
                 }
-                let mut set = std::collections::HashSet::new();
+                let Ok(previous) = pol.read().map(|g| g.clone()) else { continue };
+                let mut reads = Vec::with_capacity(leaders.len());
                 for leader in leaders {
                     let plan = copybot_hot::dataapi::Plan {
                         endpoint: copybot_hot::dataapi::Endpoint::Activity,
@@ -7461,25 +7462,25 @@ and its age is real"
                             &plan,
                         )
                         .await;
-                    if walked.failed.is_some() {
-                        continue;
-                    }
-                    let rows = walked.rows;
-                    for r in &rows {
-                        let ty = r["type"].as_str().unwrap_or("");
-                        let political = ty == "SPLIT" || ty == "MERGE"
-                            || is_political_title(r["title"].as_str().unwrap_or(""));
-                        if political {
-                            if let Some(cid) = r["conditionId"]
-                                .as_str()
-                                .and_then(copybot_hot::merge::condition_id_bytes)
-                            {
-                                set.insert(cid);
+                    reads.push(
+                        if walked.failed.is_some() {
+                            copybot_hot::politics::LeaderRead::Failed
+                        } else {
+                            copybot_hot::politics::LeaderRead::Walked {
+                                conditions: copybot_hot::politics::conditions_in(
+                                    &walked.rows,
+                                    is_political_title,
+                                ),
+                                exhausted: walked.exhausted,
                             }
                         },
                     );
                 }
-                let n = set.len();
+                // The set only shrinks from a fully read picture; a failed or partial refresh
+                // merges into it (see `politics::next_set`).
+                let refresh = copybot_hot::politics::next_set(&previous, &reads);
+                let n = refresh.set.len();
+                let replaced = refresh.replaced;
                 if let Ok(mut g) = pol.write() {
                     *g = refresh.set;
                 }
